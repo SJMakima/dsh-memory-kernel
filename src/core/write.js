@@ -16,6 +16,8 @@ import { readFileSafe, upsertBlock, hasBlock, countBlocks, writeFileAtomic } fro
 import { withFileLock } from '../storage/lock.js';
 import { dbTx } from '../storage/db.js';
 import { countFtsDelete } from '../storage/fts-stats.js';
+import { createHash } from 'node:crypto';
+import { canonicalJson } from './governance.js';   // R-164.4：候选内容规范化哈希（确认审计四元组）
 
 export function createWritePipe({ db, cfg, vec, files, audit, security, domains }) {
   const now = () => Date.now();
@@ -504,15 +506,31 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
   /**
    * 确认 → 走正常落盘管线（p0a 直写语义：已由人工背书，无需再分类）。
    * 确认过的记忆写 reinforce 激活事件——**天生比自动入库的更持久，这个不对称是有意的**。
+   *
+   * 【R-164.4 · G3】确认元数据（RFC §4.3.1，fail-closed）：
+   *   - 必须携带 { subject, method }（确认主体 + 确认方式）——缺任一即拒；
+   *   - 候选 payload 必须带 provenance——确认只改准入状态，不能把模型生成内容
+     *     变成无来源事实（"用户确认"本身作为独立来源类型记进 provenance.confirm）；
+   *   - 审计事件含四元组：候选内容规范化哈希 + subject + method + 时间。
    */
-  async function confirmApprove(id) {
+  async function confirmApprove(id, opts = {}) {
+    const subject = typeof opts?.subject === 'string' ? opts.subject.trim() : '';
+    const method = typeof opts?.method === 'string' ? opts.method.trim() : '';
+    if (!subject || !method) return { ok: false, error: 'confirm-meta-required' };   // A2-1
     const row = db.prepare(`SELECT * FROM pending_candidates WHERE id = ? AND reason = 'confirm'`).get(id);
     if (!row) return { ok: false, error: 'not-found' };
     let payload;
     try { payload = JSON.parse(row.payload); } catch { db.prepare('DELETE FROM pending_candidates WHERE id = ?').run(id); return { ok: false, error: 'bad-payload' }; }
+    if (!payload?.provenance || typeof payload.provenance !== 'object') {
+      db.prepare('DELETE FROM pending_candidates WHERE id = ?').run(id);
+      await audit.write?.('confirm-rejected-no-provenance', { id, subject, method });
+      return { ok: false, error: 'no-provenance' };   // A2-4：无可追溯依据的候选不得凭确认入 L1
+    }
     const domain = domains.get(row.domain_id);
     if (!domain) { db.prepare('DELETE FROM pending_candidates WHERE id = ?').run(id); return { ok: false, error: 'domain-gone' }; }
 
+    const candidateHash = `sha256:${createHash('sha256').update(canonicalJson(payload), 'utf8').digest('hex')}`;
+    const confirmedAt = now();
     const result = await persistNewEntry(payload, domain);
     db.prepare('DELETE FROM pending_candidates WHERE id = ?').run(id);
     const entryId = result?.entry?.id;
@@ -520,10 +538,13 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
       recordActivations([entryId], 'reinforce', now());
       // 【R-144】confirm 加成：importance +0.2（cap 1.0）——确认过的记忆更耐冷存、排序略前。
       // md 真相源同步重写（importance 在 state 块里，R-88 纪律）。
+      // 【R-164.4】同一次重写把确认元数据写进 provenance.confirm——"用户确认"是独立来源
+      // 类型（A2-3），确认记录四元组落真相源，不伪装成原始对话证据（§4.3.1）。
       try {
         const e = loadEntry(db, entryId);
         if (e) {
           e.importance = Math.min(1.0, (e.importance ?? 0.5) + (cfg.write.confirmGate?.confirmBoost ?? 0.2));
+          e.provenance = { ...(e.provenance ?? {}), confirm: { subject, method, at: confirmedAt, candidateHash } };
           dbTx(db, () => upsertEntryRow(db, e));
           syncExtractLinks(e);
           const p = await files.locateEntryPath(e);
@@ -533,7 +554,8 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
         await audit.write?.('confirm-boost-failed', { entryId, error: String(err?.message ?? err).slice(0, 150) });
       }
     }
-    await audit.write?.('confirm-approved', { id, domainId: row.domain_id, entryId: entryId ?? null });
+    // A2-2：审计四元组（候选内容 hash + 主体 + 方式 + 时间）
+    await audit.write?.('confirm-approved', { id, domainId: row.domain_id, entryId: entryId ?? null, subject, method, candidateHash, at: confirmedAt });
     return { ok: true, result };
   }
 

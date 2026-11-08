@@ -28,6 +28,8 @@ npm test           # 331 条用例全绿即装好
 - `sqlite-vec`：装不上时向量路自动降级为三路召回，其余功能不受影响。
 - `usearch`：可选加速（SIMD 精确扫描，8 万条 8~10ms）。装不上时内存索引层自动禁用，向量路回到逐查询取 BLOB 的 vec0 路径（慢但结果一致）。
 
+**测试分层**：`npm test` 是通用内核测试（不依赖 DSH 宿主，CI 直接跑）；`replay/` 目录下是**宿主生命周期专项**（cordis 时序复现、真实 apply 故障注入），需要真实宿主依赖（`@deepseek-ai/cordis`，可用 `CORDIS_PATH` 指定路径），手动运行：`node replay/cordis-fiber-replay.mjs`。CI 不跑宿主专项——这是有意分层，不是遗漏。
+
 > 版本说明：`package.json` 的 `0.1.0` 是 npm 包 / API 版本；内核实现版本沿 `CHANGELOG.md` 的 `4.31.x` 版本链（当前 `4.31.21.1`）。两者不是一个东西。
 
 ## 快速开始（CLI）

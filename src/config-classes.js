@@ -44,6 +44,7 @@ export const SECTION_CLASS = {
   diary: 'hot',          // 【R-139】日记：enabled 与摘录上限每次生成都现读
   privacy: 'hot',        // 【R-112/R-117】可见性判定在每次检索时读，改完下外审即生效
   domainAllowlist: 'hot',
+  cognitive: 'hot',      // 【R-164.2】L2 聚合阈值下次 rebuild 现读即生效（纯函数派生天然热）；注意阈值属 R_v 纪律：改值须升 cognitive.js RULE_VERSION
 };
 
 /** 显式例外。**前缀匹配**：`retrieve.memIndex` 覆盖其全部子键。 */

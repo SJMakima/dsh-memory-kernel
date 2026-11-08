@@ -62,7 +62,7 @@
 
 **断言**：从锁获取成功到 kernel 对象完整构造，任何一步失败都必须回收已建资源（embedder/worker → db → 锁，同 closeKernel 顺序）；close 分阶段清理且幂等——任一阶段失败不阻断锁释放，重复 close 无副作用；宿主 init 失败做完整 kernel.close 而非只放锁；git init/.gitignore 等 root 写操作在锁获取之后执行。**验收标准：无论哪个初始化步骤失败、关闭步骤失败或热重载，都不留打开的旧 kernel，不留阻挡新实例的自有锁。**
 **锚点**：`src/kernel.js` createKernel 构造期 try/catch 守护（R-159.1）+ closeKernel 分阶段幂等实现 + git 段在锁后；`dsh/lib-index.js` apply 失败完整 close；openDatabase 失败清理（v4.31.10）与 apply 失败兜底（v4.31.9）为前两层。
-**测试**：r159 kernel 接线（拿锁/释放/fiber 重放/apply 兜底/双进程）；fault-injection「db 文件损坏 → 锁不残留」「构造段早期失败（domains 撞 id）/ 中期失败（loadExternalTable）→ 锁不残留」「close 幂等」；`test/cordis-fiber-replay.mjs` 事件流水证据（fiber.update 先卸后启，可复现）。
+**测试**：r159 kernel 接线（拿锁/释放/fiber 重放/apply 兜底/双进程）；fault-injection「db 文件损坏 → 锁不残留」「构造段早期失败（domains 撞 id）/ 中期失败（loadExternalTable）→ 锁不残留」「close 幂等」；`replay/cordis-fiber-replay.mjs` 事件流水证据（宿主专项，手动运行）（fiber.update 先卸后启，可复现）。
 
 ## I11 导入不复活已遗忘身份
 

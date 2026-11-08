@@ -136,7 +136,7 @@ test('R-149：闸门关 = 老双发行为；闸门开 = uncertain 只进确认�
   assert.equal(queue[0].reason ?? 'confirm', 'confirm');
 
   // 确认 → 落库 + reinforce 激活
-  const ap = await kOn.write.confirmApprove(queue[0].id);
+  const ap = await kOn.write.confirmApprove(queue[0].id, { subject: '测试员', method: 'human' });   // R-164.4 G3
   assert.equal(ap.ok, true, '确认成功');
   const row = kOn.db.prepare('SELECT id FROM entries WHERE text LIKE ?').get('%拿不准的候选%');
   assert.ok(row, '确认后正式入库');

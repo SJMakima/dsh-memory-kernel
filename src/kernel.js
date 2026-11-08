@@ -28,6 +28,7 @@ import { createWritePipe } from './core/write.js';
 import { createRetriever } from './core/retrieve.js';
 import { createDream } from './core/dream.js';
 import { createAssembler } from './core/assemble.js';
+import { createCognitive } from './core/cognitive.js';
 import { createTranscript } from './core/transcript.js';
 import { createInner } from './core/inner.js';
 import { createEmotions } from './core/emotion.js';
@@ -109,6 +110,7 @@ export async function createKernel(options = {}) {
   let retrieve;
   let dream;
   let assembler;
+  let cognitive;
   let extractor;
   let forgetter;
   let whenEmbeddingReady;
@@ -215,6 +217,9 @@ export async function createKernel(options = {}) {
     });
     dream = createDream({ db, cfg, vec, files, audit, domains, write, llm, diary, inner, transcript, emotions });
     assembler = createAssembler({ db, cfg, audit, domains, emotions });
+    // 【R-164.2】认知派生层：L2 场景派生 MVP（纯函数全量重算，AD-01/05/06 见 cognitive.js 文件头）。
+    // 【R-164.4】注入 domains/gate：inspectFor 的域路由（I13）与来源闭包可见性判定与检索同源。
+    cognitive = createCognitive({ db, cfg, audit, domains, gate });
 
     // P0b：LLM 注入式接入（transport 见 adapters/llm-chat.js）。不注入就没有 extract 入口，
     // remember（手写候选）照常可用 —— 两条入口共用同一条落盘管线。
@@ -629,6 +634,16 @@ export async function createKernel(options = {}) {
       appendEmotionSelf: (...a) => { assertStableForWrite(); return appendEmotionSelf(...a); },
       transcript, inner, emotions, diary,
       write,   // 写管线本体（R-149 确认队列等治理动作经此）——"写走管线"铁律的管线就是它
+      // 【R-164.2】认知派生层（域内检查器：rebuild 是写操作挂 assertStableForWrite；
+      // inspect/stats 只读；rebuildFromScratch 是 T06 重建通道，同样写挂）
+      cognitive: {
+        rebuild: async (...a) => { assertStableForWrite(); return cognitive.rebuild(...a); },
+        rebuildFromScratch: async (...a) => { assertStableForWrite(); return cognitive.rebuildFromScratch(...a); },
+        inspect: (...a) => cognitive.inspect(...a),
+        inspectFor: (...a) => cognitive.inspectFor(...a),       // 【R-164.4】主体级授权读取（§6.5.1）
+        evidenceChain: (...a) => cognitive.evidenceChain(...a), // 【R-164.4】L0→L1 证据链追溯（T01）
+        stats: () => cognitive.stats(),
+      },
     };
     lifecycle = {
       init, dream: (...a) => { assertStableForWrite(); return runDream(...a); }, maybeDream,

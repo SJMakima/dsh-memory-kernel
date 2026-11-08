@@ -160,6 +160,21 @@ export const DEFAULTS = {
     rereadEnforcePenalty: true,
   },
 
+  // 【R-164.2】认知派生层（Cognitive Memory Layer MVP）——规则阈值属治理语义，
+  // 变更会进 G_v（governance.js GOVERNANCE_SUBTREES 不含此树：阈值属 R_v 规则定义，
+  // 改它必须升 cognitive.js 的 RULE_VERSION，热改无效——这是"代码变了版本号必须变"的纪律）。
+  cognitive: {
+    l2: {
+      minEntries: 3,     // 同一 subjectKey×topicTag 的事实数 ≥ 此值才聚合成 L2 场景（AR-03 阈值 N 的 MVP 取值）
+    },
+    l3: {
+      // 【AR-06 · r3 冻结】L3-floor 硬下限、无例外：null = 隐私评估未定值 → L3 不生产
+      // （fail-closed：没有隐私下限就不产画像）。定值前 L3 Persona 不得标称生产隐私治理完成。
+      floor: null,
+      minScenarios: 2,   // 同一（域×subjectKey）的有效 L2 场景数 ≥ 此值才聚合出 L3 Persona
+    },
+  },
+
   dream: {
     idleMs: 1_800_000,
     minIntervalMs: 3_600_000,

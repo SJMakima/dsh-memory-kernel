@@ -63,12 +63,38 @@ if (!srcExists || !entryExists) {
   process.exit(1);
 }
 
-// 【外审】第三方/审计环境的可复现性：目标缺失时给出明确指引而非一串"目标缺失"——
-// 解压发布包的 deploy 目录到任意位置，DSH_PLUGIN_DIR 指向它（或 DSH_HOME 指向宿主根）即可复核。
+// 【外审 P1-06 修复】第三方/审计环境的可复现性：目标缺失时两条可执行路径——
+//   ① `node scripts/sync-to-dsh.mjs --stage <dir>`：从**源码包本身**生成临时部署目录
+//      （按 mapping 结构落盘），再设 DSH_PLUGIN_DIR=<dir> 重跑 --check 完成逐文件比较；
+//   ② 本机宿主：DSH_PLUGIN_DIR 指向 ~/.dsh/plugins/dsh-memory-kernel。
+// 不再指向发布包里不存在的 deploy/ 目录。
+const stageIdx = process.argv.indexOf('--stage');
+if (stageIdx > 0) {
+  const stageDir = process.argv[stageIdx + 1];
+  if (!stageDir) { console.error('--stage 需要目标目录参数'); process.exit(1); }
+  for (const { from, to } of mapping) {
+    const a = path.join(project, from);
+    const b = path.join(stageDir, to);
+    if (!await exists(a)) { console.error(`源缺失：${from}`); process.exit(1); }
+    const sa = await fs.stat(a);
+    if (sa.isDirectory()) await fs.cp(a, b, { recursive: true });
+    else {
+      await fs.mkdir(path.dirname(b), { recursive: true });
+      await fs.copyFile(a, b);
+    }
+  }
+  console.log(`✓ 已从源码生成临时部署目录：${stageDir}`);
+  console.log(`  复核：DSH_PLUGIN_DIR=${stageDir} node scripts/sync-to-dsh.mjs --check`);
+  process.exit(0);
+}
+
 if (!await exists(target)) {
   if (CHECK) {
     console.error(`部署目标不存在：${target}`);
-    console.error('审计/第三方环境：将发布包内 deploy 目录解压到任意位置，设 DSH_PLUGIN_DIR 指向它后重跑（本机宿主默认 ~/.dsh/plugins/dsh-memory-kernel）。');
+    console.error('审计/第三方环境两条路径：');
+    console.error(`  ① 生成临时部署目录并复核：node scripts/sync-to-dsh.mjs --stage <目录>`);
+    console.error(`     然后 DSH_PLUGIN_DIR=<目录> node scripts/sync-to-dsh.mjs --check`);
+    console.error('  ② 本机宿主：DSH_PLUGIN_DIR 指向 ~/.dsh/plugins/dsh-memory-kernel');
     process.exit(1);
   }
   await fs.mkdir(target, { recursive: true });

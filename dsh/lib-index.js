@@ -1112,8 +1112,9 @@ async function status() {
             const body = await readBody(req);
             const id = Number(body?.id);
             if (!Number.isInteger(id)) return json(res, 400, { error: 'id required' });
-            const r = await kernel.memory.write.confirmApprove(id);
-            return json(res, r.ok ? 200 : 404, r);
+            // 【R-164.4 · G3】确认元数据必填：主体=宿主操作者，方式=human（设置页人工背书）
+            const r = await kernel.memory.write.confirmApprove(id, { subject: String(body?.subject ?? 'dsh-user'), method: 'human' });
+            return json(res, r.ok ? 200 : 400, r);
           }
           if (req.method === 'POST' && sub === '/actions/confirm-reject') {
             const body = await readBody(req);

@@ -95,7 +95,7 @@ test('confirm 加成：+0.2 落库并同步 md；衰减不动 importance', async
   );
   const q = kOn.write.confirmQueue();
   const impBefore = 0.5;   // 普通 fact
-  const ap = await kOn.write.confirmApprove(q[0].id);
+  const ap = await kOn.write.confirmApprove(q[0].id, { subject: '测试员', method: 'human' });   // R-164.4 G3：确认元数据必填
   assert.equal(ap.ok, true);
   assert.ok(Math.abs(impOf(kOn, ap.result.entry.id) - (impBefore + 0.2)) < 1e-9, 'confirm 加成 +0.2');
 

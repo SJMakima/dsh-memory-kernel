@@ -56,6 +56,8 @@ export const CONFIG_ONLY = [
   'inner.*',
   'diary.*',
   'emotion.*',
+  // 【R-164.2】认知派生阈值：AR-03 阈值 N 属校准参数（R_v 纪律：改值须升 RULE_VERSION），不进表单
+  'cognitive.*',
   // 【R-112/R-117】隐私档位：owner 白名单与可见性开关走设置页「隐私」卡片，不进通用表单
   'privacy.*',
 ];

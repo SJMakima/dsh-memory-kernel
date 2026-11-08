@@ -176,6 +176,31 @@ CREATE TABLE IF NOT EXISTS entry_links (
 CREATE INDEX IF NOT EXISTS idx_entry_links_src ON entry_links(entry_id);
 CREATE INDEX IF NOT EXISTS idx_entry_links_dst ON entry_links(linked_id);
 
+-- 【R-164.2 · G4】认知派生层（Cognitive Memory Layer，docs/R-164-RFC.md §4.2）：
+-- L2/L3 是**可丢弃的派生数据**（AD-01 纯函数全量重算）——本表清空后必须能仅凭
+-- 权威来源（entries/entry_triples）+ 版本化规则重算出正确状态（T06）。
+-- 身份三概念（§4.2.1）：id=存储身份（ULID，不进 outputHash）；logical_key=稳定逻辑身份；
+-- output_hash=规范化内容摘要。三哈希（source_set/governance/rule）任一变化 → 旧版本失效（I14）。
+CREATE TABLE IF NOT EXISTS derived_objects (
+  id                  TEXT PRIMARY KEY,
+  logical_key         TEXT NOT NULL,             -- 'L2:<domain>:<subjectKey>' 稳定逻辑身份
+  layer               TEXT NOT NULL,             -- L2 | L3（第一版只产 L2）
+  domain_id           TEXT NOT NULL,             -- I13：单域归属，不绑定即不落库
+  rule_version        TEXT NOT NULL,             -- R_v：不可变规则定义快照标识（§4.7）
+  governance_version  TEXT NOT NULL,             -- G_v：canonical JSON 内容哈希（governance.js）
+  source_set_hash     TEXT NOT NULL,             -- §4.6 来源集合摘要（排序+去重+内容版本）
+  output_hash         TEXT NOT NULL,             -- §4.2.1 规范化派生内容摘要（含 logicalKey 引用，不含 ULID）
+  sources             TEXT NOT NULL,             -- JSON：来源 id 数组（L2 的来源是 L1 entries）
+  confidence          REAL NOT NULL DEFAULT 0,   -- §4.5：确定性描述指标，不参与准入
+  sensitivity         TEXT NOT NULL DEFAULT 'normal',  -- 敏感度单调继承（AR-01/02/05）
+  status              TEXT NOT NULL DEFAULT 'active',  -- active | stale | retired（三态，§7.3）
+  payload             TEXT NOT NULL,             -- JSON：派生内容本体
+  created_at          INTEGER NOT NULL,
+  superseded_by       TEXT                       -- 版本替代链（复用 entries.superseded_by 语义，R-164.1①）
+);
+CREATE INDEX IF NOT EXISTS idx_derived_logical ON derived_objects(logical_key, status);
+CREATE INDEX IF NOT EXISTS idx_derived_status  ON derived_objects(status, domain_id);
+
 CREATE TABLE IF NOT EXISTS identity_metrics (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   domain_id    TEXT NOT NULL,

@@ -70,7 +70,9 @@ record('sync:dsh:check 源码与部署一致', sync.status === 0, (sync.stdout ?
 /* ④ 可选：发布包逐文件 hash 比对 */
 for (const zipPath of process.argv.slice(2)) {
   const abs = path.resolve(zipPath);
-  const listPath = abs + '.sha256.txt';
+  // 【外审 P1-05】两种清单不许混用：`.manifest.sha256.txt` = 逐文件清单（本脚本消费）；
+  // `.sha256.txt` = 整包哈希 sidecar（传输校验用，GitHub Release 资产）。
+  const listPath = abs + '.manifest.sha256.txt';
   if (!fs.existsSync(abs)) { record(`发布包 ${path.basename(abs)}`, false, '文件不存在'); continue; }
   if (!fs.existsSync(listPath)) { record(`发布包 ${path.basename(abs)}`, false, '缺 .sha256.txt 清单，拒绝无清单发布'); continue; }
 
