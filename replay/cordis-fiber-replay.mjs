@@ -8,25 +8,18 @@
  *   ③ 新 apply 启动时拿到干净锁，无"同进程自撞"。
  *
  * 运行（需要宿主 asar 目录下的 cordis；与生产同源）：
- *   node test/cordis-fiber-replay.mjs
+ *   node replay/cordis-fiber-replay.mjs
  * 可用环境变量 CORDIS_PATH 覆盖 cordis 入口。
  * 输出为带时间戳的事件流水（原始证据），全部断言通过时退出码 0。
  */
-import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 const CORDIS = process.env.CORDIS_PATH
   ?? path.join(os.homedir(), '.dsh', 'extracted-asar', 'node_modules', '@deepseek-ai', 'cordis', 'lib', 'index.js');
-const require = createRequire(import.meta.url);
-const { Context } = await import(pathToFileUrl(CORDIS));
-
-
-function pathToFileUrl(p) {
-  const abs = path.resolve(p.replace(/\\/g, '/'));
-  return new URL(`file:///${abs.split(':')[0]}:${abs.slice(abs.indexOf(':') + 1)}`.replace(/\\/g, '/'));
-}
+const { Context } = await import(pathToFileURL(CORDIS).href);
 
 /* 锁模拟：进程内单例（模拟 writer.lock 的获取/释放语义） */
 const lockLog = [];
@@ -66,7 +59,11 @@ const waitReleases = async (n, timeoutMs = 2000) => {
     await new Promise((r) => setTimeout(r, 10));
   }
 };
-while (!events.some((e) => e.event === 'apply:end')) await new Promise((r) => setTimeout(r, 10));
+const startedAt = Date.now();
+while (!events.some((e) => e.event === 'apply:end')) {
+  if (Date.now() - startedAt > 5000) throw new Error('等待首次 apply 完成超时');
+  await new Promise((r) => setTimeout(r, 10));
+}
 
 // 连续两次 fiber.update（热重载路径）：观察 apply/dispose 的交错顺序。
 // 不依赖 fiber.await（它不等 dispose 的异步收尾），轮询事件流水直到锁释放落定——证据以事件时序为准。
@@ -90,7 +87,7 @@ for (let i = 1; i < applies.length; i++) {
   const prev = releases.find((r) => r.t < applies[i].t && (i === 1 || r.t > applies[i - 1].t));
   if (!prev) { violations++; console.error(`✗ 第 ${i + 1} 次 apply 前未见旧实例完整释放（fiber.update 并发窗口）`); }
 }
-const finalRelease = releases.length >= applies.length - 1;
+const finalRelease = applies.length === 3 && releases.length === applies.length;
 if (!finalRelease) { violations++; console.error('✗ 结束时存在未释放的锁'); }
 
 console.log(`\n结论：${violations === 0 ? '通过' : '不通过'}——fiber.update 先卸后启语义成立，dispose 完整跑完后新 apply 才开始；锁无自撞窗口。`);

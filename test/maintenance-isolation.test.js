@@ -28,6 +28,9 @@ test('两个资料目录使用同名域时，写入键、重建、词表及运�
   assert.ok(a.health.applyConfigPatch({ retrieve: { synonymGroups: [] } }).applied.includes('retrieve.synonymGroups'));
   assert.deepEqual([count(a), count(b)], [0, 1]);
   assert.equal(b.retrieve.tripleSearch('爱喝', 'demo', 5).length, 1);
+  assert.deepEqual(a.health.synonymDiagnostics('饮料').expansionWords, []);
+  assert.deepEqual(b.health.synonymDiagnostics('饮料').expansionWords, ['咖啡']);
+  assert.equal(a.health.synonymDiagnostics('爱喝').expandedQuery, '茶饮');
 });
 
 test('已打开的只读连接能看见新主体，遗忘后读写双方都丢弃旧词表', async (t) => {

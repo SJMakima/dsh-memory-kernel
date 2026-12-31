@@ -314,7 +314,9 @@ export function createTools(kernel, { trustSessionArgs = false } = {}) {
         required: ['entry_id', 'confirm'],
       },
       async handler(args = {}, ctx = {}) {
-        const r = await kernel.lifecycle.forget(String(args.entry_id ?? ''), {
+        const r = await kernel.lifecycle.forgetFor(String(args.entry_id ?? ''), {
+          sessionId: trustedSession(ctx, args),
+          viewer: ctx.viewer ?? ctx.userId ?? null,
           confirmId: String(args.confirm ?? ''),
           reason: args.reason ? String(args.reason).slice(0, 200) : undefined,
         });

@@ -12,7 +12,7 @@
  *      （外审：此前场景 2 发生在 waitLockGone 之后，不构成竞态证据——已纠正。）
  *   ④ webServer 注册中途抛错走同一条 effect 回收路径。
  *
- * 运行：node test/dsh-apply-fault-replay.mjs（依赖宿主 asar 目录的 cordis，见 CORDIS_PATH）
+ * 运行：node replay/dsh-apply-fault-replay.mjs（可指定 CORDIS_PATH 和 DSH_PLUGIN_DIR）
  * 退出码 0 = 全部断言通过。事件流水即原始证据（docs/dsh-apply-fault-evidence.txt 由重定向落盘）。
  */
 import fs from 'node:fs/promises';
@@ -30,7 +30,8 @@ const { Context } = await import(pathToFileURL(CORDIS));
 /* 【R-159.5-B · 外审】加载归属校验：部署副本必须与本仓库 dsh/lib-index.js 逐字节一致，
  * 否则测试结果无法归属当前代码——拒绝运行（先 npm run sync:dsh）。 */
 import { fileURLToPath } from 'node:url';
-const DEPLOYED = path.join(os.homedir(), '.dsh/plugins/dsh-memory-kernel/lib/index.js');
+const pluginDir = process.env.DSH_PLUGIN_DIR ?? path.join(os.homedir(), '.dsh/plugins/dsh-memory-kernel');
+const DEPLOYED = path.resolve(pluginDir, 'lib/index.js');
 const REPO_LIB = fileURLToPath(new URL('../dsh/lib-index.js', import.meta.url));
 const sha256File = async (p) => createHash('sha256').update(await fs.readFile(p)).digest('hex');
 {

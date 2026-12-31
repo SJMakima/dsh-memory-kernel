@@ -9,6 +9,23 @@ import { localDate } from '../src/core/diary.js';
 import { candidate, sandbox } from '../fixtures/maintenance.js';
 
 const domains = () => [defineDomain({ id: 'demo' }), defineDomain({ id: 'more' })];
+
+test('工具遗忘：知道 ID 和确认串仍需可信会话，普通宿主兜底域不能代替会话身份', async (t) => {
+  const { k } = await sandbox(t, { domains: [defineDomain({ id: 'demo', matchSessionId: () => true })] });
+  const { entry } = await k.remember(candidate('只对原对话可见的个人安排', { sensitivity: 'private' }));
+  await k.remember(candidate('公开对话的个人安排'));
+  const tools = createTools(k);
+  const args = { entry_id: entry.id, confirm: entry.id, sessionId: 'demo:a' };
+  assert.equal((await tools.memory_search.handler({ query: '个人安排', sessionId: 'demo:a' })).results.length, 0);
+  for (const ctx of [{}, { sessionId: 'demo:b' }]) {
+    assert.equal((await tools.memory_forget.handler(args, ctx)).forgotten, false);
+  }
+  assert.equal((await k.tombstonedIds()).size, 0);
+  const owner = { sessionId: 'demo:a' };
+  await assert.rejects(tools.memory_forget.handler({ ...args, confirm: 'other' }, owner), /确认/);
+  assert.equal((await tools.memory_forget.handler(args, owner)).forgotten, true);
+  assert.equal((await k.tombstonedIds()).size, 1);
+});
 const messages = (content) => [
   { role: 'user', content: '<memory_context>旧轮内容</memory_context>\n原文' },
   { role: 'user', content },

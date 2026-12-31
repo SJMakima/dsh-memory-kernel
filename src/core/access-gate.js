@@ -42,7 +42,7 @@ export function createAccessGate({ cfg }) {
    * 铁律②：context 的准入链。任何一步不过 → null（调用方必须原样返回 null，不得降级）。
    * deps 显式注入（domains / security / loadEntry），gate 不私持内核引用——模块化不引事件总线。
    */
-  function admitContext({ entryId, request, domains, security, loadEntry }) {
+  function admitEntry({ entryId, request, domains, security, loadEntry }, forForget = false) {
     if (typeof request?.sessionId !== 'string' || !request.sessionId) return null;
     const e = loadEntry(entryId);
     if (!e) return null;
@@ -60,8 +60,7 @@ export function createAccessGate({ cfg }) {
     };
     if (!pairVisible(e, accessRequest)) return null;
     // 与检索 admit 同语义的硬排除：被取代的旧账、冷存条目不单独取回
-    if (e.superseded_by != null) return null;
-    if (e.cold || e.archived_topic) return null;
+    if (!forForget && (e.superseded_by != null || e.cold || e.archived_topic)) return null;
     if (!security.verifyEntrySignature(e, (id) => domains.get(id))) return null;
     return { entry: e, domain: viewerDomain, accessRequest };
   }
@@ -72,5 +71,7 @@ export function createAccessGate({ cfg }) {
     return e.domain_id === viewerDomain.id || (cfg.domainAllowlist?.[viewerDomain.id] ?? []).includes(e.domain_id);
   }
 
-  return { pairVisible, scopeAllowed, admitContext };
+  // 删除可以针对冷存或被取代的旧版本。是否允许只由调用入口决定，外部参数不能切换。
+  return { pairVisible, scopeAllowed, admitContext: (deps) => admitEntry(deps),
+    canForget: (deps) => Boolean(admitEntry(deps, true)) };
 }

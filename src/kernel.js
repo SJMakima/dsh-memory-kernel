@@ -423,7 +423,8 @@ export async function createKernel(options = {}) {
     async function search(req = {}) {
       if (!ready) throw new Error('kernel not ready');
       const sessionId = req.sessionId ?? req.domain;
-      const domain = cfg.plugin.blockedSessions?.includes(sessionId) ? null : domains.routeDomain(sessionId);
+      const domain = typeof sessionId !== 'string' || !sessionId.trim() || cfg.plugin.blockedSessions?.includes(sessionId)
+        ? null : domains.routeDomain(sessionId);
       if (!domain) return { domain: null, entries: [], contexts: [], intent: 'factual', elapsedMs: 0, coldScanMs: 0, opsQuery: !!req.includeCold };
       return retrieve.retrieve({
         ...req,
@@ -456,6 +457,14 @@ export async function createKernel(options = {}) {
       return { entry: e, original };
     }
 
+    // Agent 工具必须以宿主会话核对条目。未获准与不存在返回同样的结果，不读取原始上下文。
+    async function forgetFor(entryId, request = {}) {
+      if (!cfg.plugin.enabled || !gate.canForget({
+        entryId, request, domains, security, loadEntry: (id) => loadEntry(db, id),
+      })) return { forgotten: false, entryId, positions: {}, tombstone: null };
+      return forgetter.forget(entryId, { confirmId: request.confirmId, reason: request.reason });
+    }
+
     /**
      * `agent/pre-step`：自包含短路（唯一判定点 [R-45]）→ 检索 → 三段组装。
      * 返回的 messages 已剥离历史动态段并注入本轮动态段。
@@ -468,7 +477,7 @@ export async function createKernel(options = {}) {
         return { skipped: 'disabled', system: '', messages: assembler.stripHistoricalDynamic(messages) };
       }
       const query = lastUserText(messages);
-      const domain = domains.routeDomain(sessionId);
+      const domain = typeof sessionId === 'string' && sessionId.trim() ? domains.routeDomain(sessionId) : null;
       if (!domain) return { skipped: 'no-domain', system: '', messages: assembler.stripHistoricalDynamic(messages) };
       const request = { sessionId, viewer: viewer ?? userId ?? null };
 
@@ -656,7 +665,7 @@ export async function createKernel(options = {}) {
     memory = {
       search, context,
       // 【故障注入审计】写入口在 rebuild 运行期一律拒绝（见 assertStableForWrite 注释）；
-      // 读入口（search/context/transcript/inner/emotions/diary/extract 等）不受影响。
+      // 纯读入口不受影响。extract 可能写入候选或记忆，同样要求写权限。
       remember: guardWrite(remember),
       extract: guardWrite(extract), preStep, postStep, intentOf,
       appendTranscript: guardWrite(appendTranscript),
@@ -682,6 +691,7 @@ export async function createKernel(options = {}) {
       init, dream: guardWrite(runDream), maybeDream: guardWrite(maybeDream),
       rebuild: (opts) => track(rebuild(opts)),
       forget: guardWrite(forgetter.forget),
+      forgetFor: guardWrite(forgetFor),
       tombstonedIds: () => forgetter.tombstonedIds(),
       drainPending: guardWrite(drainPending), backfillVectors: guardWrite(write.backfillEmbeddings),
       close: closeKernel, whenEmbeddingReady,
@@ -702,6 +712,15 @@ export async function createKernel(options = {}) {
       auditSummary: (opts) => audit.summary(opts),
       audit,
       applyConfigPatch: applyPatch,
+      synonymDiagnostics(query) {
+        const { expandAttributeAliases, synonymExtrasFor } = lexiconFor(cfg);
+        const expanded = expandAttributeAliases(query);
+        return {
+          query, expandedQuery: expanded === query ? null : expanded,
+          expansionWords: synonymExtrasFor(query).split(' ').filter(Boolean),
+          enabled: cfg.retrieve.queryExpansion !== false,
+        };
+      },
       listIdentityForks,
       resolveIdentityFork: guardWrite(resolveIdentityFork),
       // 向量子系统诊断（只读）：R-137 实际形态 / 分片计数 / model_meta
