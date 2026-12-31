@@ -10,6 +10,7 @@ import { clearVocab, lexiconFor } from './vocab.js';
 import { markFtsOptimize } from '../storage/fts-stats.js';
 import { mineCooccurrenceLinks, isValidLink } from './links.js';
 import { scanRebuildSource } from './rebuild-source.js';
+import { redactForgottenFacts } from './forget.js';
 
 // 向量只按批次留在 JS 堆中。TEMP 属于本连接，异步等待模型时不持有正式索引的写事务。
 async function stageVectors({ db, cfg, vec }, entries, progress) {
@@ -125,6 +126,7 @@ function installSnapshot({ db, vec, vecInfo, cfg }, source, { clean, progress, r
     db.prepare('UPDATE model_meta SET model_id = ?, dim = ?, created_at = ? WHERE id = 1')
       .run(cfg.embedding.model, vec.dim, started);
   }
+  redactForgottenFacts(db, tombstoned);
   return rebuildLinks(db, started);
 }
 

@@ -325,8 +325,7 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
       });
       countFtsDelete(1);                   // 冷存移动也是一次 FTS 删改（9a 的窗口内）
 
-      vec.remove(e.id, e.domain_id);
-      write.decShardCount(e.domain_id);      // 唯一允许 -1 的调用点
+      if (vec.remove(e.id, e.domain_id)) write.decShardCount(e.domain_id);
       archived++;
     }
     clearVocab(db);                          // 剔除本库的冷存残留，让词表懒重建

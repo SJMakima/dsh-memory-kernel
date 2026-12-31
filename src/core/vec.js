@@ -310,27 +310,30 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
    */
   function remove(entryId, domainId) {
     // 没有嵌入模型时，已存在的向量仍要随遗忘和冷存一起移除。
-    if (!vec.enabled) return;
+    if (!vec.enabled) return false;
     if (!vec.canPartition) {
       const table = domainId ? safeTable(domainId) : null;
       if (table) {
-        try { db.prepare(`DELETE FROM ${table} WHERE entry_id = ?`).run(entryId); } catch { /* 表可能未建 */ }
+        const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+        const removed = exists && db.prepare(`DELETE FROM ${table} WHERE entry_id = ?`).run(entryId).changes > 0;
         memIndex.remove(domainId, entryId);
-        return;
+        return Boolean(removed);
       }
+      let removed = false;
       for (const r of db.prepare('SELECT domain_id FROM vec_shards').all()) {
-        try { db.prepare(`DELETE FROM ${safeTable(r.domain_id)} WHERE entry_id = ?`).run(entryId); } catch { /* 表可能未建 */ }
+        if (remove(entryId, r.domain_id)) removed = true;
       }
       // 不知道删的是哪个域 → 整层丢弃。残留的后果是"召回里混着已删除的 id"，
       // 宁可下外审重灌一次（几十~几百 ms），也不能让已删条目继续被检索出来。
       memIndex.clear('remove-unknown-domain');
       memRefused.clear();
       memRetry.clear();
-      return;
+      return removed;
     }
-    db.prepare('DELETE FROM entries_vec WHERE entry_id = ?').run(entryId);
+    const removed = db.prepare('DELETE FROM entries_vec WHERE entry_id = ?').run(entryId).changes > 0;
     if (domainId) memIndex.remove(domainId, entryId);
     else { memIndex.clear('remove-unknown-domain'); memRefused.clear(); memRetry.clear(); }
+    return removed;
   }
 
   /**
@@ -386,6 +389,7 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
 
   return {
     enabled, dim, hasEmbedder: Boolean(embedder), canPartition: vec.canPartition,
+    get storageAvailable() { return !!vec.enabled; },
     embedTexts, embedQuery, search, upsert, remove, shardCount, isReady,
     mode, resetIndex, clearStorage,
     indexStats: () => memIndex.stats(),

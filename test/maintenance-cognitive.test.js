@@ -16,6 +16,22 @@ async function seed(t, { floor = 'normal', tags = ['工作', '生活'], ...entry
   return { k, c, ids };
 }
 
+test('遗忘移除活动及退役 L2 副本内的事实值，回放遗忘记录也会再次清理', async (t) => {
+  const { k, c, ids } = await seed(t);
+  await k.remember(candidate('工作的第四条事实', { topicTags: ['工作'] }));
+  await c.rebuild();
+  const copied = () => k.db.prepare("SELECT id, payload FROM derived_objects WHERE layer='L2' AND instr(payload, ?) > 0").all(ids[0]);
+  const old = copied();
+  assert.equal(old.length, 2);
+  const result = await k.forget(ids[0], { confirmId: ids[0] });
+  assert.equal(result.positions.derivedRedacted, 2);
+  assert.deepEqual(copied(), []);
+  assert.equal(c.inspect({ domainId: 'demo', layer: 'L2' }).objects.length, 1);
+  k.db.prepare('UPDATE derived_objects SET payload = ? WHERE id = ?').run(old[0].payload, old[0].id);
+  await k.rebuild();
+  assert.deepEqual(copied(), []);
+});
+
 test('T22：重复派生与整库重建不会更换未变画像的 ID、堆积 retired 版本或断开来源边', async (t) => {
   const { k, c } = await seed(t);
   const rows = () => k.db.prepare('SELECT id, status, sources FROM derived_objects ORDER BY id').all();

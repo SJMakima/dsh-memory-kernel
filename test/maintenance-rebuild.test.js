@@ -151,3 +151,19 @@ test('向量分片全量对账能补回缺失的域，缺少可选扩展时整�
   }
   assert.equal((await k.search({ sessionId: 'demo:a', query: '物品清单' })).entries.length, 1);
 });
+
+test('未生成向量的条目遗忘不误减分片计数，无模型维护实例仍可清理已有向量', async (t) => {
+  const { k, open } = await sandbox(t);
+  const { entry } = await k.remember(candidate('需要清理的现有向量'));
+  const hadStorage = k.vec.enabled;
+  await k.close();
+  const offline = await open({ embedder: null, embeddingWorker: false });
+  assert.equal(offline.vec.enabled, false);
+  const pending = (await offline.remember(candidate('离线新增的不带向量的条目'))).entry;
+  await offline.forget(pending.id, { confirmId: pending.id });
+  assert.equal(offline.vec.shardCount('demo'), hadStorage ? 1 : 0);
+  await offline.forget(entry.id, { confirmId: entry.id });
+  assert.equal(offline.vec.shardCount('demo'), 0);
+  if (hadStorage) assert.equal(offline.db.prepare('SELECT count(*) n FROM entries_vec').get().n, 0);
+  assert.equal((await offline.tombstonedIds()).size, 2);
+});

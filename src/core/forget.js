@@ -35,6 +35,17 @@ import { clearVocab } from './vocab.js';
 
 const TOMBSTONE_DIR = '.tombstones';
 
+// L2 的 facts 会复制三元组值。遗忘还要清理已退役版本的内容，保留 ID 和版本链供审计。
+export function redactForgottenFacts(db, ids) {
+  if (!ids.size) return 0;
+  return db.prepare(`UPDATE derived_objects
+    SET payload = '{}', status = CASE WHEN status = 'active' THEN 'stale' ELSE status END
+    WHERE layer = 'L2' AND payload != '{}' AND EXISTS (
+      SELECT 1 FROM json_each(CASE WHEN json_valid(sources) THEN sources ELSE '[]' END) s
+      WHERE s.value IN (SELECT value FROM json_each(?))
+    )`).run(JSON.stringify([...ids])).changes;
+}
+
 export function createForgetter({ db, cfg, vec, files, audit, write }) {
   /**
    * 物理删除一条记忆，六个位置一次清。
@@ -198,6 +209,7 @@ export function createForgetter({ db, cfg, vec, files, audit, write }) {
         db.prepare('DELETE FROM entries_fts_cold WHERE entry_id = ?').run(entryId);
         db.prepare('DELETE FROM entry_triples WHERE entry_id = ?').run(entryId);
         db.prepare('DELETE FROM entries WHERE id = ?').run(entryId);
+        positions.derivedRedacted = redactForgottenFacts(db, new Set([entryId]));
         positions.sqlite = 'deleted';
       });
       clearVocab(db, domainId);
@@ -207,12 +219,12 @@ export function createForgetter({ db, cfg, vec, files, audit, write }) {
     }
 
     /* ── ③ 向量行 + 内存索引 ──────────────────────── */
-    if (vec?.enabled) {
+    if (vec?.storageAvailable) {
       try {
-        vec.remove(entryId, domainId);
-        db.prepare(`UPDATE vec_shards SET vector_count = MAX(0, vector_count - 1), updated_at = ?
-                    WHERE domain_id = ?`).run(Date.now(), domainId);
-        positions.vector = 'removed';
+        if (vec.remove(entryId, domainId)) {
+          write.decShardCount(domainId);
+          positions.vector = 'removed';
+        }
       } catch (err) {
         degraded = true;
         positions.vector = `failed: ${String(err?.message ?? err).slice(0, 120)}`;
