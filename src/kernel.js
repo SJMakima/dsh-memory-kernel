@@ -52,25 +52,26 @@ import { createLlmRouter } from './adapters/llm-router.js';
 export async function createKernel(options = {}) {
   const cfg = loadConfig(options.config ?? {});
   const { setAttributeAliases, setSynonymGroups } = lexiconFor(cfg);
-  await fs.mkdir(cfg.storage.root, { recursive: true });
+  const forceReadonly = options.readOnly === true;
+  if (!forceReadonly) await fs.mkdir(cfg.storage.root, { recursive: true });
 
   // 【R-159】单写者契约（可选启用）：锁在 openDatabase 之前拿，失败即抛——
   // 第二个写实例不允许"开库后才发现"，那会留下"已打开但没归属"的 db 句柄。
   // 只读旁路实例（allowShared）并行允许；默认关闭以保持既有行为，宿主/CLI 显式开启。
   let writerLock = null;
-  if (options.singleWriter) {
+  if (options.singleWriter && !forceReadonly) {
     writerLock = await acquireWriterLock(cfg.storage.root, {
       kernelVersion: options.kernelVersion ?? '0.1.0',
       allowShared: options.singleWriter === 'shared',
     });
     if (!writerLock.acquired && options.singleWriter === 'shared') writerLock = null;   // shared 探测到活锁 = 本实例只读
   }
-  const readonly = options.singleWriter === 'shared' && !writerLock;
+  const readonly = forceReadonly || (options.singleWriter === 'shared' && !writerLock);
   const audit = createAudit(cfg.storage.root, { readonly });
   // 只读实例的整段生命周期禁止落盘，即使持锁者退出也不会自动晋升。
   const requireWriter = () => {
     if (readonly) {
-      throw new Error('本实例以只读旁路打开（另一进程持有 writer.lock，R-159 单写者契约）：写入/rebuild/forget/dream 不可用');
+      throw new Error('本实例以只读旁路打开（R-159 单写者契约），不允许写入、重建、遗忘或巩固');
     }
   };
 

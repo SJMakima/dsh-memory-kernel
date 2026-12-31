@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createTools } from '../src/index.js';
@@ -9,6 +11,28 @@ import { localDate } from '../src/core/diary.js';
 import { candidate, sandbox } from '../fixtures/maintenance.js';
 
 const domains = () => [defineDomain({ id: 'demo' }), defineDomain({ id: 'more' })];
+
+test('CLI --shared 在无人持锁时也拒绝写入，不重建维度、不自动初始化错误路径', async (t) => {
+  const { root, k, open } = await sandbox(t, { singleWriter: true });
+  await k.remember(candidate('共享模式检索这条记录'));
+  await k.close();
+  const file = path.join(root, 'index.db');
+  const before = await fs.readFile(file);
+  const cli = fileURLToPath(new URL('../bin/dsh-memory.js', import.meta.url));
+  const run = (...args) => promisify(execFile)(process.execPath, [cli, ...args, '--shared', '--domain', 'demo']);
+  const result = await run('search', '共享模式', '--root', root);
+  assert.match(result.stdout, /共享模式检索这条记录/);
+  await assert.rejects(run('remember', '这里不允许写入', '--root', root), /只读旁路/);
+  const missing = path.join(root, 'missing');
+  await assert.rejects(run('stats', '--root', missing));
+  await assert.rejects(fs.stat(missing), { code: 'ENOENT' });
+  assert.deepEqual(await fs.readFile(file), before);
+  const reader = await open({ readOnly: true });
+  assert.equal(reader.db.readonly, true);
+  assert.equal(reader.writerLock, null);
+  assert.equal(reader.db.prepare('SELECT dim FROM model_meta').get().dim, 32);
+  assert.equal(reader.db.prepare('SELECT count(*) n FROM retrieval_log').get().n, 0);
+});
 
 test('工具遗忘：知道 ID 和确认串仍需可信会话，普通宿主兜底域不能代替会话身份', async (t) => {
   const { k } = await sandbox(t, { domains: [defineDomain({ id: 'demo', matchSessionId: () => true })] });

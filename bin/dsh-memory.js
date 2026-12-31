@@ -39,6 +39,7 @@ if (!cmd || cmd === 'help' || cmd === '--help') {
   dsh-memory search "<查询>" [--top 5] [--cold]
   dsh-memory context <entry_id>
   dsh-memory doctor --root <目录>  # 只读检查，错误返回非零
+  检索、取回或查看统计时可加 --shared，只读打开已有库，即使无写锁也不会建库。
   dsh-memory extract "<消息>" [--message-id <id>]
   dsh-memory dream | rebuild | stats | backfill
   公共参数: --root <目录>  --domain <域id>
@@ -77,7 +78,8 @@ async function runKernelCommand() {
       domains: [domain],
       llm,
       gitInit: false,
-      singleWriter: flag('shared', false) === true ? 'shared' : true,
+      singleWriter: true,
+      readOnly: argv.includes('--shared'),
     });
   } catch (err) {
     if (err?.name === 'WriterLockError') {
