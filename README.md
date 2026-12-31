@@ -1,12 +1,17 @@
 # dsh-memory-kernel
 
-> 测试版。已有资料请先备份，升级前阅读[检查与恢复](docs/recovery.md)。
-本地记忆内核：**Markdown 真相源 + SQLite 派生层**。把对话里值得留的内容（事实 / 边界 / 技能 / 模式）抽取成结构化条目落盘——Markdown 是人能直接读改的真相源，SQLite 做派生索引；检索时四路召回 + 加权 RRF 组装出带出身的上下文；dream 负责巩固、衰减与冷存。
+[![CI](https://github.com/SJMakima/dsh-memory-kernel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SJMakima/dsh-memory-kernel/actions/workflows/ci.yml)
+
+本地记忆内核。用 Markdown 保存事实、边界、技能和模式，用 SQLite 建立检索索引。检索结果保留来源，`dream` 负责巩固、衰减和冷存。
+
+> **2027-01-01 源码更新**　修复重建时可能丢失权限、DSH 工具共用会话身份和多个进程争抢写锁的问题。新增只读检查命令 `doctor`。[查看更新记录](CHANGELOG.md) · [检查与恢复](docs/recovery.md)
+>
+> **测试版升级提醒**　先停止写入并备份整个记忆库。旧条目的可见范围可能只保存在 `index.db` 中，请保留原索引、密钥和 `.tombstones`。
 
 **特性**
 
 - 按全文、三元组、近期记忆和向量四路召回，使用加权 RRF 合并结果
-- Markdown 真相源：条目就是普通 `.md` 文件，`rebuild` 可从 Markdown 全量重建索引
+- 用 `rebuild` 从热区、冷存 Markdown 和遗忘记录重建索引，旧格式权限的恢复条件见[升级说明](docs/recovery.md)
 - LLM 抽取全链：schema 清洗 → isUseful → 四分类判重（redundant / update / uncertain / new）
 - dream 巩固：激活结算、差分衰减、冷存归档、补嵌闭环
 - 按会话控制私密条目。普通条目遵守项目的多域检索配置
@@ -34,7 +39,7 @@ npm run eval:privacy
 
 `npm test` 检查内核和适配层的调用边界。完整向量测试需要可选依赖。精简安装和 Cordis 的隔离回放步骤见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-> npm 包和 API 版本为 `0.1.0`。上一个内核里程碑为 `4.31.21.1`，本次维护见 [CHANGELOG.md](CHANGELOG.md) 的未发布部分。
+> npm 包和 API 版本为 `0.1.0`。上一个内核里程碑为 `4.31.21.1`。本次更新随仓库源码提供，沿用现有版本号。
 
 ## 快速开始（CLI）
 
