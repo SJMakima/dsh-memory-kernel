@@ -268,6 +268,7 @@ export async function createKernel(options = {}) {
         // 只读打开空库或不同维度的库也不能触发 bootstrap 或模型迁移。
       } else if (empty) {
         const result = await rebuildAll({ db, cfg, files, vec, vecInfo, audit, domains });
+        if (!db.prepare('SELECT 1 FROM diary LIMIT 1').get()) result.diary = await replayDiaries();
         await audit.dream({ event: 'bootstrap-rebuild', ...result });
       } else if (vecInfo.dimMismatch && !embedder) {
         // 无嵌入后端的旁路实例（导入器/CLI）撞上维度不匹配：**绝不能重建**——重建 = 把库里
@@ -823,10 +824,21 @@ export async function createKernel(options = {}) {
     if (!d) return { written: 0 };
     return emotions.appendSelf({ sessionId, domainId: d, emotion, note, now });
   }
+  async function replayDiaries() {
+    let count = 0;
+    const failedDomains = [];
+    for (const d of domains.list()) {
+      try { count += await diary.rebuildFromMd(d.id); }
+      catch (err) {
+        failedDomains.push(d.id);
+        await audit.write('rebuild', { event: 'diary-replay-failed', domainId: d.id, code: err.code ?? err.name });
+      }
+    }
+    if (count) await audit.write('rebuild', { event: 'diary-replayed', count });
+    return { count, failedDomains };
+  }
+
   async function rebuild(opts) {
-    // 【R-137】rebuild 会 DELETE 全表再重灌、重排 id，内存索引必须先整体失效：
-    // 留着旧 flat 的后果不是变慢，是**张冠李戴**（旧 id→下标 已与库脱节，查 A 返回 B 且不报错）。
-    // 顺序是"先清再重建"：清掉之后 rebuild 里的 upsert 会因域未加载而跳过，正好。
     requireWriter();
     if (closePromise) throw new Error('kernel 已关闭或正在关闭');
     if (rebuildRunning) throw new Error('rebuild 已在进行中，拒绝重入');
@@ -835,12 +847,8 @@ export async function createKernel(options = {}) {
       // 先阻止新写入，等已获准的写入完成，再拍摄 Markdown 快照。
       if (inFlight.size) await Promise.allSettled([...inFlight]);
       const r = await rebuildAll({ db, cfg, files, vec, vecInfo, audit, domains }, opts);
-      // 【R-139】日记也是 md 真相源：表从 domains/*/diary/*.md 重灌（幂等，删行重插）
-      try {
-        let diaryN = 0;
-        for (const d of domains.list()) diaryN += await diary.rebuildFromMd(d.id);
-        if (diaryN) await audit.write('rebuild', { event: 'diary-replayed', count: diaryN });
-      } catch { /* 日记重放失败不挡 entries 的 rebuild 结果 */ }
+      // 日记按已注册域独立恢复，异常不吞掉，也不推翻已提交的主索引。
+      r.diary = await replayDiaries();
       return r;
     } finally {
       rebuildRunning = false;
