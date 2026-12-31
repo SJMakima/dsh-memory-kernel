@@ -47,7 +47,8 @@ export async function scanRebuildSource({ db, cfg, audit, domains }, progress = 
     FROM entries WHERE id = ? AND domain_id = ?`);
   const indexed = db?.prepare('SELECT sha256 FROM files WHERE path = ?');
   const legacyAccess = { preserved: 0, defaulted: 0 };
-  const seen = new Set();
+  const seen = new Map();
+  const emptied = new Map();
   const parsedFiles = [];
   const entries = [];
   const tombstoneHits = [];
@@ -70,7 +71,7 @@ export async function scanRebuildSource({ db, cfg, audit, domains }, progress = 
     if (!md.trim()) {
       const prior = indexed?.get(file);
       if (!prior) continue;
-      if (prior.sha256 !== digest) fail(file, '已索引的文件被清空');
+      if (prior.sha256 !== digest) emptied.set(domainId, file);
     }
     if ((md.trim() && !list.length) || list.length !== (md.match(/^##[ \t]/gm) ?? []).length) {
       // I12：新发现的纯垃圾/半截文件不能影响其余索引；原本有效的文件变坏则拒绝覆盖。
@@ -86,7 +87,7 @@ export async function scanRebuildSource({ db, cfg, audit, domains }, progress = 
     for (const e of list) {
       if (tombstoned.has(e.id)) { skipped++; continue; }
       if (seen.has(e.id)) fail(file, '条目 ID 重复', e.id);
-      seen.add(e.id);
+      seen.set(e.id, domainId);
       e.domain_id = domainId;
       e.cold = cold;
       if (ACCESS.some((k) => !Object.hasOwn(e, k))) {
@@ -110,6 +111,12 @@ export async function scanRebuildSource({ db, cfg, audit, domains }, progress = 
       entries.push(e);
     }
     if (skipped) tombstoneHits.push({ path: file, skipped });
+  }
+  // 合法迁移可留下空热分片。全域读完后，再确认旧行都能在同域找到或已明确遗忘。
+  for (const [domainId, file] of emptied) {
+    for (const { id } of db.prepare('SELECT id FROM entries WHERE domain_id = ?').iterate(domainId)) {
+      if (seen.get(id) !== domainId && !tombstoned.has(id)) fail(file, '分片已清空且旧条目缺失', id);
+    }
   }
   return { parsedFiles, entries, tombstoned, tombstoneHits, tombstoneCorrupt, legacyAccess, unknown };
 }
