@@ -234,6 +234,11 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
     }
 
     const entry = buildEntry(c, domain, cfg, now());
+    // 人工确认来源和加成与正文一次落盘，避免二次重写失败或文件 SHA 失配。
+    if (opts.confirm) {
+      entry.provenance = { ...entry.provenance, confirm: opts.confirm };
+      entry.importance = Math.min(1, entry.importance + (cfg.write.confirmGate?.confirmBoost ?? 0.2));
+    }
     const date = localDate(entry.recorded_at, cfg.storage.timezone);
 
     if (!tryConsumeQuota(domain.id, date)) {
@@ -355,7 +360,8 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
   async function reconcilePending(c, domain, embedding) {
     let rows;
     try {
-      rows = db.prepare('SELECT id, payload FROM pending_candidates WHERE domain_id = ? ORDER BY rowid DESC LIMIT 50').all(domain.id);
+      rows = db.prepare(`SELECT id, payload FROM pending_candidates WHERE domain_id = ?
+        AND reason != 'confirm' ORDER BY rowid DESC LIMIT 50`).all(domain.id);
     } catch { return; }   // 表不存在（极早期 schema）= 无对账对象
     if (!rows.length) return;
     const cClean = stripDateLike(c.text);
@@ -513,15 +519,22 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
      *     变成无来源事实（"用户确认"本身作为独立来源类型记进 provenance.confirm）；
    *   - 审计事件含四元组：候选内容规范化哈希 + subject + method + 时间。
    */
+  const approving = new Set();
   async function confirmApprove(id, opts = {}) {
     const subject = typeof opts?.subject === 'string' ? opts.subject.trim() : '';
     const method = typeof opts?.method === 'string' ? opts.method.trim() : '';
     if (!subject || !method) return { ok: false, error: 'confirm-meta-required' };   // A2-1
     const row = db.prepare(`SELECT * FROM pending_candidates WHERE id = ? AND reason = 'confirm'`).get(id);
     if (!row) return { ok: false, error: 'not-found' };
+    if (approving.has(row.id)) return { ok: false, error: 'in-progress' };
+    if (row.expire_at <= now()) {
+      db.prepare('DELETE FROM pending_candidates WHERE id = ?').run(row.id);
+      await audit.write('confirm-expired', { id: row.id, domainId: row.domain_id });
+      return { ok: false, error: 'expired' };
+    }
     let payload;
     try { payload = JSON.parse(row.payload); } catch { db.prepare('DELETE FROM pending_candidates WHERE id = ?').run(id); return { ok: false, error: 'bad-payload' }; }
-    if (!payload?.provenance || typeof payload.provenance !== 'object') {
+    if (typeof payload?.provenance?.session_id !== 'string' || !payload?.sourceRef?.adapter_id || !payload.sourceRef.locator) {
       db.prepare('DELETE FROM pending_candidates WHERE id = ?').run(id);
       await audit.write?.('confirm-rejected-no-provenance', { id, subject, method });
       return { ok: false, error: 'no-provenance' };   // A2-4：无可追溯依据的候选不得凭确认入 L1
@@ -530,39 +543,29 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
     if (!domain) { db.prepare('DELETE FROM pending_candidates WHERE id = ?').run(id); return { ok: false, error: 'domain-gone' }; }
 
     const candidateHash = `sha256:${createHash('sha256').update(canonicalJson(payload), 'utf8').digest('hex')}`;
-    const confirmedAt = now();
-    const result = await persistNewEntry(payload, domain);
-    db.prepare('DELETE FROM pending_candidates WHERE id = ?').run(id);
-    const entryId = result?.entry?.id;
-    if (entryId) {
-      recordActivations([entryId], 'reinforce', now());
-      // 【R-144】confirm 加成：importance +0.2（cap 1.0）——确认过的记忆更耐冷存、排序略前。
-      // md 真相源同步重写（importance 在 state 块里，R-88 纪律）。
-      // 【R-164.4】同一次重写把确认元数据写进 provenance.confirm——"用户确认"是独立来源
-      // 类型（A2-3），确认记录四元组落真相源，不伪装成原始对话证据（§4.3.1）。
-      try {
-        const e = loadEntry(db, entryId);
-        if (e) {
-          e.importance = Math.min(1.0, (e.importance ?? 0.5) + (cfg.write.confirmGate?.confirmBoost ?? 0.2));
-          e.provenance = { ...(e.provenance ?? {}), confirm: { subject, method, at: confirmedAt, candidateHash } };
-          dbTx(db, () => upsertEntryRow(db, e));
-          syncExtractLinks(e);
-          const p = await files.locateEntryPath(e);
-          if (p) await writeMarkdownAtomic(e, p);
-        }
-      } catch (err) {
-        await audit.write?.('confirm-boost-failed', { entryId, error: String(err?.message ?? err).slice(0, 150) });
+    const confirm = { subject, method, at: now(), candidateHash };
+    // 单写者内，同一行在异步落盘期间不能再次确认或拒绝。失败释放占用、保留原确认行。
+    approving.add(row.id);
+    try {
+      const result = await persistNewEntry(payload, domain, { confirm, reenqueue: false });
+      if (result.status !== 'written') {
+        return { ok: false, error: result.status === 'pending' ? 'quota-full' : result.status };
       }
+      const entryId = result.entry.id;
+      db.prepare("DELETE FROM pending_candidates WHERE id = ? AND reason = 'confirm'").run(row.id);
+      recordActivations([entryId], 'reinforce', now());
+      await audit.write('confirm-approved', { id: row.id, domainId: row.domain_id, entryId, ...confirm });
+      return { ok: true, result };
+    } finally {
+      approving.delete(row.id);
     }
-    // A2-2：审计四元组（候选内容 hash + 主体 + 方式 + 时间）
-    await audit.write?.('confirm-approved', { id, domainId: row.domain_id, entryId: entryId ?? null, subject, method, candidateHash, at: confirmedAt });
-    return { ok: true, result };
   }
 
   /** 拒绝 → 删 + audit。拒绝本身也是记忆治理的一部分（用户说了"这个不用记"）。 */
   async function confirmReject(id, note = '') {
-    const row = db.prepare(`SELECT payload FROM pending_candidates WHERE id = ? AND reason = 'confirm'`).get(id);
+    const row = db.prepare(`SELECT id, payload FROM pending_candidates WHERE id = ? AND reason = 'confirm'`).get(id);
     if (!row) return { ok: false, error: 'not-found' };
+    if (approving.has(row.id)) return { ok: false, error: 'in-progress' };
     db.prepare('DELETE FROM pending_candidates WHERE id = ?').run(id);
     let text = '';
     try { text = JSON.parse(row.payload)?.text?.slice(0, 80) ?? ''; } catch { /* 坏 payload */ }

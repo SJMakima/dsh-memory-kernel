@@ -55,6 +55,7 @@ export function serializeEntryBlock(e) {
   L.push(`  model_version: ${JSON.stringify(p.model_version ?? '')}`);
   L.push(`  extracted_at: ${iso(p.extracted_at)}`);
   L.push(`  source_content_hash: ${JSON.stringify(p.source_content_hash ?? '')}`);
+  if (p.confirm) L.push(`  confirm: ${JSON.stringify(p.confirm)}`);
 
   L.push(`signature: ${e.signature ? JSON.stringify(e.signature) : 'null'}`);
   L.push(`signature_key_id: ${e.signature_key_id ? JSON.stringify(e.signature_key_id) : 'null'}`);
@@ -220,6 +221,7 @@ export function parseEntryBlock(block) {
     model_version: prov.model_version ?? '',
     extracted_at: ms(prov.extracted_at) ?? e.recorded_at ?? Date.now(),
     source_content_hash: prov.source_content_hash ?? '',
+    ...(prov.confirm != null ? { confirm: prov.confirm } : {}),
   };
   e.source_ref ??= { adapter_id: 'unknown', locator: 'unknown' };
 
