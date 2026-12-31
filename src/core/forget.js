@@ -29,6 +29,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { readFileSafe, removeBlock, hasBlock, countBlocks, writeFileAtomic } from '../storage/md.js';
 import { withFileLock } from '../storage/lock.js';
+import { isColdPath, normalizePath } from '../pure/paths.js';
 import { dbTx } from '../storage/db.js';
 
 const TOMBSTONE_DIR = '.tombstones';
@@ -134,7 +135,7 @@ export function createForgetter({ db, cfg, vec, files, audit, write }) {
         let names = [];
         try { names = (await fs.readdir(coldDir)).filter((f) => f.endsWith('.md')).sort(); } catch (dirErr) { names = []; coldDirErr = `readdir ${coldDir}: ${dirErr?.code ?? dirErr?.message ?? dirErr}`; }
         for (const f of names) {
-          const p = path.join(coldDir, f);
+          const p = normalizePath(path.join(coldDir, f));
           let t = '';
           try { t = await readFileSafe(p); } catch (e_) { mdIoErr ??= `read ${p}: ${e_?.code ?? e_?.message ?? e_}`; continue; }
           if (hasBlock(t, entryId)) { coldP = p; mdText = t; break; }
@@ -158,7 +159,7 @@ export function createForgetter({ db, cfg, vec, files, audit, write }) {
           if (countBlocks(after) === 0) {
             await fs.rm(mdPath, { force: true }).catch(() => {});
             files.deleteFileRow?.(mdPath);
-            positions.coldFile = mdPath.endsWith('/cold/') || mdPath.includes('/cold/') ? 'removed' : 'removed-empty';
+            positions.coldFile = isColdPath(mdPath) ? 'removed' : 'removed-empty';
           } else {
             await files.refreshFileSha(mdPath, after).catch(() => {});
           }

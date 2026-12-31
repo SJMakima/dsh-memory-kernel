@@ -60,6 +60,11 @@ export function serializeEntryBlock(e) {
   L.push(`signature_key_id: ${e.signature_key_id ? JSON.stringify(e.signature_key_id) : 'null'}`);
 
   L.push('state:');
+  // 只从域默认值重算会把条目级 private 改回 normal。显式 false 也必须往返。
+  L.push(`  identity_scope: ${JSON.stringify(e.identity_scope ?? 'domain')}`);
+  L.push(`  shareable: ${e.shareable === true}`);
+  L.push(`  sensitivity: ${JSON.stringify(e.sensitivity ?? 'normal')}`);
+  L.push(`  archived_topic: ${e.archived_topic === true}`);
   L.push(`  persistence: ${round(e.persistence_at_decay)}`);
   L.push(`  persistence_init: ${round(e.persistence_init)}`);
   L.push(`  last_decay_at: ${iso(e.last_decay_at)}`);
@@ -70,6 +75,7 @@ export function serializeEntryBlock(e) {
   L.push(`  importance: ${round(e.importance ?? 0.5)}`);   // 【R-144】重要性轴进真相源（R-88：新字段必须进 md）
   L.push(`  trust_prior_logit: ${round(e.trust_prior_logit)}`);
   L.push(`  trust_posterior_logit: ${round(e.trust_posterior_logit)}`);
+  L.push(`  trust_updated_at: ${iso(e.trust_updated_at ?? e.recorded_at)}`);
   L.push(`  superseded_by: ${e.superseded_by ? JSON.stringify(e.superseded_by) : 'null'}`);
   L.push(`  supersedes: ${JSON.stringify(e.supersedes ?? [])}`);
 
@@ -138,7 +144,7 @@ function parseFlowMap(s) {
  * 但**这是重建路径**，缺 state 时必须在 audit 里留痕（见 rebuild.js）。
  */
 export function parseEntryBlock(block) {
-  const lines = block.split('\n');
+  const lines = block.split(/\r?\n/);
   const idMatch = /^## ([0-9A-HJKMNP-TV-Z]{26})/.exec(lines[0] ?? '');
   if (!idMatch) return null;
 
@@ -229,15 +235,14 @@ export function parseEntryBlock(block) {
     ?? ((e.entry_type === 'boundary' || e.entry_type === 'skill') ? 1.0 : 0.5);
   e.trust_prior_logit = state.trust_prior_logit ?? 0;
   e.trust_posterior_logit = state.trust_posterior_logit ?? e.trust_prior_logit;
-  e.trust_updated_at = e.recorded_at ?? Date.now();
+  e.trust_updated_at = ms(state.trust_updated_at) ?? e.recorded_at ?? Date.now();
   e.superseded_by = state.superseded_by ?? null;
   e.supersedes = Array.isArray(state.supersedes) ? state.supersedes : [];
 
-  // 以下字段不在 Markdown 里，由调用方（重建 / 落库）补齐
-  e.identity_scope = 'domain';
-  e.shareable = false;
-  e.sensitivity = 'normal';
-  e.archived_topic = false;
+  // 老文件缺字段时留空，由重建按同域、同 ID 的旧行或域配置补齐。
+  for (const key of ['identity_scope', 'shareable', 'sensitivity', 'archived_topic']) {
+    if (Object.hasOwn(state, key)) e[key] = state[key];
+  }
   // 【R-95】情绪在 Markdown 里（老文件没有 → neutral），owner 缺省 user
   e.emotion ??= 'neutral';
   e.emotion_owner ??= 'user';
@@ -347,7 +352,10 @@ export async function listMarkdownFiles(root) {
   for (const dir of ['domains', 'cold']) {
     const base = path.join(root, dir);
     let doms;
-    try { doms = await fs.readdir(base, { withFileTypes: true }); } catch { continue; }
+    try { doms = await fs.readdir(base, { withFileTypes: true }); } catch (err) {
+      if (err.code === 'ENOENT') continue;
+      throw err;
+    }
     for (const d of doms) {
       if (!d.isDirectory()) continue;
       const files = await fs.readdir(path.join(base, d.name));
@@ -357,5 +365,5 @@ export async function listMarkdownFiles(root) {
       }
     }
   }
-  return out;
+  return out.sort();
 }

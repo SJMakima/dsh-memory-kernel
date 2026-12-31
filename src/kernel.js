@@ -17,7 +17,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { loadConfig, DEFAULTS } from './config.js';
 import { applyConfigPatch } from './config-classes.js';
-import { openDatabase, recreateVecTable } from './storage/db.js';
+import { openDatabase } from './storage/db.js';
 import { createAudit } from './storage/audit.js';
 import { createFileStore } from './storage/files.js';
 import { createDomainRegistry } from './core/domains.js';
@@ -250,11 +250,8 @@ export async function createKernel(options = {}) {
         // 维度与 model_meta 不一致 → 拒绝服务并触发全量重建（§18）。
         // ⚠ 必须重建**表结构**（DROP+CREATE）：DELETE 只清数据，旧表的 vec0 维度声明还在，
         // 新维度向量灌进去直接 SqliteError（实测：1024 表 vs lexvec 32 维）。
-        recreateVecTable(db, { dim: embedder?.dim ?? cfg.embedding.dim });
-        db.exec('DELETE FROM vec_shards');
+        // 表结构和 model_meta 同步放到预检后的替换事务，失败时保留整套旧索引。
         const result = await rebuildAll({ db, cfg, files, vec, vecInfo, audit, domains });
-        db.prepare('UPDATE model_meta SET model_id = ?, dim = ?, created_at = ? WHERE id = 1')
-          .run(cfg.embedding.model, embedder?.dim ?? cfg.embedding.dim, Date.now());
         await audit.dream({ event: 'dim-mismatch-rebuild', ...result });
       }
       ready = true;
@@ -798,7 +795,6 @@ export async function createKernel(options = {}) {
     if (rebuildRunning) throw new Error('rebuild 已在进行中，拒绝重入');
     rebuildRunning = true;
     try {
-      vec.resetIndex('rebuild');
       const r = await rebuildAll({ db, cfg, files, vec, vecInfo, audit, domains }, opts);
       // 【R-139】日记也是 md 真相源：表从 domains/*/diary/*.md 重灌（幂等，删行重插）
       try {

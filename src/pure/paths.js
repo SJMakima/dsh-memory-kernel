@@ -9,7 +9,7 @@
  * 【R-81】分片名是 `2026-10-26.part-01.md`，不是 `2026-10-26/part-01.md`。
  * 按日期子目录写出来的路径会被这里判为非法名 → 不写 files 行 → 分片映射退化成目录扫描。
  */
-export const PATH_RE = /(?:^|\/)(\d{4}-\d{2}(?:-\d{2})?)(?:\.part-(\d{2}))?\.md$/;
+export const PATH_RE = /(?:^|\/)(\d{4}-\d{2}(?:-\d{2})?)(?:\.part-(\d{2,}))?\.md$/;
 
 export const normalizeSlashes = (p) => String(p ?? '').replace(/\\/g, '/');
 
@@ -21,19 +21,18 @@ export function normalizePath(p) {
 export function parsePartPath(p) {
   const m = PATH_RE.exec(normalizeSlashes(p));
   if (!m) return null;
-  return { date: m[1], part: m[2] ? Number(m[2]) : 0 };
+  const part = Number(m[2] ?? 0);
+  return Number.isSafeInteger(part) ? { date: m[1], part } : null;
 }
 
 /** `<root>/(domains|cold)/<domain_id>/<file>.md` → 倒数第二段。 */
 export function domainIdOfPath(p) {
   const segs = normalizePath(p).split('/');
-  const i = Math.max(segs.lastIndexOf('domains'), segs.lastIndexOf('cold'));
-  if (i < 0 || i + 2 >= segs.length) return null;
-  return segs[i + 1];
+  return ['domains', 'cold'].includes(segs.at(-3)) ? segs.at(-2) || null : null;
 }
 
 export function isColdPath(p) {
-  return normalizePath(p).split('/').includes('cold');
+  return normalizePath(p).split('/').at(-3) === 'cold';
 }
 
 export function localDate(ms, timeZone) {

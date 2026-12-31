@@ -99,8 +99,16 @@ export function createFileStore({ db, cfg, audit }) {
       if (hasBlock(md, entry.id)) return r.path;
     }
     // files 表落后于磁盘（比如刚重建一半）→ 最后再扫一次已知分片名
-    for (let part = await maxExistingPart(entry.domain_id, date); part >= 0; part--) {
-      const p = partPath(cfg.storage.root, entry.domain_id, date, part);
+    // 只查真实存在的分片，避免稀疏编号导致从 max 到 0 的无效 IO。
+    const dir = path.join(cfg.storage.root, 'domains', entry.domain_id);
+    let names;
+    try { names = await fs.readdir(dir); } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      names = [];
+    }
+    for (const name of names) {
+      if (parsePartPath(name)?.date !== date) continue;
+      const p = path.join(dir, name).replace(/\\/g, '/');
       const md = await readFileSafe(p);
       if (hasBlock(md, entry.id)) return p;
     }

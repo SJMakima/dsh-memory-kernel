@@ -64,7 +64,8 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
 
   const cacheGet = db.prepare('SELECT embedding FROM embedding_cache WHERE text_hash = ? AND model_id = ? AND dim = ?');
   const cachePut = db.prepare(`INSERT INTO embedding_cache(text_hash, embedding, model_id, dim)
-                               VALUES (?, ?, ?, ?) ON CONFLICT(text_hash) DO UPDATE SET embedding = excluded.embedding`);
+                               VALUES (?, ?, ?, ?) ON CONFLICT(text_hash) DO UPDATE SET
+                               embedding = excluded.embedding, model_id = excluded.model_id, dim = excluded.dim`);
 
   async function embedTexts(rawTexts) {
     // 入嵌统一剥日期时间（【全链路唯一入嵌口】：存储/判重/rebuild/查询四侧一致）——
@@ -75,7 +76,7 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
     const missing = [];
     texts.forEach((t, i) => {
       const row = cacheGet.get(sha256(t), cfg.embedding.model, dim);
-      if (row) {
+      if (row && row.embedding.byteLength === dim * Float32Array.BYTES_PER_ELEMENT) {
         const b = row.embedding;
         out[i] = new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
       } else missing.push(i);
@@ -361,6 +362,19 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
    * 漏了这步的后果不是变慢，是**张冠李戴**（旧 flat 的 id 映射已与库脱节，
    * 查 A 返回 B 且不报错）——那种错误比慢 60ms 严重得多。
    */
+  // 清理当前向量布局的实际表，不能让每域一表的旧版路径残留冷存或已遗忘向量。
+  function clearStorage() {
+    if (vec.canPartition) {
+      db.exec('DELETE FROM entries_vec');
+      return;
+    }
+    fallbackTables.clear();
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE '%USING vec0(%'").all();
+    for (const { name } of tables) {
+      if (/^entries_vec_[A-Za-z0-9_]+$/.test(name)) db.exec(`DELETE FROM "${name}"`);
+    }
+  }
+
   function resetIndex(reason = 'rebuild') {
     memIndex.clear(reason);
     memRefused.clear();
@@ -369,7 +383,7 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
 
   return {
     enabled, dim, embedTexts, embedQuery, search, upsert, remove, shardCount, isReady,
-    mode, resetIndex,
+    mode, resetIndex, clearStorage,
     indexStats: () => memIndex.stats(),
   };
 }
