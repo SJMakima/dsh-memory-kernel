@@ -6,6 +6,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { acquireWriterLock, computeRootId } from '../src/storage/root-lock.js';
+import { _locks, withFileLock } from '../src/storage/lock.js';
+import { createPlugin, defineDomain } from '../src/index.js';
 
 async function setup(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-lock-race-'));
@@ -14,6 +16,40 @@ async function setup(t) {
   const stale = { rootId: await computeRootId(root), pid: 999999999, processStartTime: 1, instanceId: 'gone', acquiredAt: 2 };
   return { root, file, stale };
 }
+
+test('插件工具注册失败释放锁与数据库，半注册的回调保持禁用，修复后可重新安装', async (t) => {
+  const { root, file } = await setup(t);
+  const p = createPlugin({ singleWriter: true, gitInit: false, embeddingWorker: false,
+    config: { storage: { root, dbPath: path.join(root, 'index.db') } }, domains: [defineDomain({ id: 'demo' })] });
+  let first;
+  await assert.rejects(p.setup({ registerTool(descriptor, fn) {
+    if (first) throw new Error('host-registration-failed');
+    first = fn;
+  } }), /host-registration-failed/);
+  assert.equal(p.kernel, null);
+  await assert.rejects(fs.stat(file), { code: 'ENOENT' });
+  assert.equal((await first({}, {})).status, 'disabled');
+  await p.setup({});
+  try {
+    assert.equal(p.kernel.ready, true);
+    assert.equal((await first({}, {})).status, 'disabled');
+  } finally { await p.kernel.close(); }
+});
+
+test('分片锁：首个任务失败不会破坏后续排队，末个任务结束才回收路径', async () => {
+  const key = 'ordered-file-lock';
+  const order = [];
+  const hold = Promise.withResolvers();
+  const first = withFileLock(key, () => { order.push(1); throw new Error('failed-first'); });
+  const second = withFileLock(key, async () => { await hold.promise; order.push(2); });
+  await assert.rejects(first, /failed-first/);
+  assert.ok(_locks.has(key));
+  const third = withFileLock(key, () => order.push(3));
+  hold.resolve();
+  await Promise.all([second, third]);
+  assert.deepEqual(order, [1, 2, 3]);
+  assert.equal(_locks.has(key), false);
+});
 
 test('失效锁接管：慢读者拿到旧内容后再恢复执行，不能移走新写者的锁', async (t) => {
   const { root, file, stale } = await setup(t);
