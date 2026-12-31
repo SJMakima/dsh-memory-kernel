@@ -9,6 +9,24 @@ import { mineCooccurrenceLinks } from '../src/core/links.js';
 import { parseMarkdownFile } from '../src/storage/md.js';
 import { domainIdOfPath, isColdPath, parsePartPath, partFileName } from '../src/pure/paths.js';
 
+test('首写拒绝会破坏重建的类型、来源和权限，合法多行正文签名能往返', async (t) => {
+  const { k } = await sandbox(t, { domains: [defineDomain({ id: 'demo', requireSignature: true })] });
+  const text = '私密笔记正文\r\n第二行内容   \r\n';
+  for (const fields of [
+    { sensitivity: 'unknown' }, { shareable: 'false' }, { topicTags: ['偏好', 3] },
+    { observedAt: Number.NaN }, { entryType: 'fact\n## bad' },
+    { sourceRef: { adapter_id: 'demo\n## bad', locator: 'manual' } },
+  ]) await assert.rejects(k.remember(candidate(text, fields)), /记忆写入失败/);
+  assert.equal(k.db.prepare('SELECT count(*) n FROM quotas').get().n, 0);
+  assert.equal(k.db.prepare('SELECT count(*) n FROM files').get().n, 0);
+  const { entry } = await k.remember(candidate(text, { entryType: undefined, sensitivity: 'private' }));
+  await k.rebuild();
+  const { entry: stored } = await k.context(entry.id, { sessionId: 'demo:a' });
+  assert.equal(stored.text, '私密笔记正文\n第二行内容');
+  assert.equal(stored.entry_type, 'fact');
+  assert.equal(stored.signature, entry.signature);
+});
+
 test('I9/I12：删除整个索引后，从 Markdown 恢复单条隐私、共享与归档状态', async (t) => {
   const { k, open, root } = await sandbox(t, { domains: [defineDomain({
     id: 'demo', shareableByDefault: true, requireSignature: true,

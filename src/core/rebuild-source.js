@@ -6,30 +6,13 @@ import fs from 'node:fs/promises';
 import { parsePartPath, domainIdOfPath, isColdPath } from '../pure/paths.js';
 import { sha256, validateDomainId } from '../pure/normalize.js';
 import { listMarkdownFiles, parseMarkdownFile } from '../storage/md.js';
+import { entryFormatIssue } from './entry.js';
 import { readTombstones } from './forget.js';
 
 const ACCESS = ['identity_scope', 'shareable', 'sensitivity', 'archived_topic'];
-const SENSITIVITIES = new Set(['normal', 'private', 'shared', 'sensitive', 'restricted']);
 
 function fail(file, reason, id = '') {
   throw new Error(`rebuild 中止：Markdown ${file} ${id} ${reason}`);
-}
-
-function checkBlock(e, file) {
-  if (!Number.isFinite(e.observed_at) || !Number.isFinite(e.recorded_at)
-    || !Number.isFinite(e.last_decay_at) || !Number.isFinite(e.trust_updated_at)) {
-    fail(file, '时间字段无效', e.id);
-  }
-  if (!e.text.trim() || !Array.isArray(e.topic_tags) || e.topic_tags.some((v) => typeof v !== 'string')
-    || !Array.isArray(e.evidence_links) || !Array.isArray(e.provenance.message_ids)
-    || typeof e.provenance.session_id !== 'string'
-    || e.triples.some((t) => ![t.subject, t.attribute, t.value].every((v) => typeof v === 'string'))) {
-    fail(file, '正文、标签、证据或三元组不完整', e.id);
-  }
-  if (!SENSITIVITIES.has(e.sensitivity) || !['domain', 'shared_core'].includes(e.identity_scope)
-    || typeof e.shareable !== 'boolean' || typeof e.archived_topic !== 'boolean') {
-    fail(file, '可见性字段无效', e.id);
-  }
 }
 
 export async function scanRebuildSource({ db, cfg, audit, domains }, progress = () => {}) {
@@ -109,7 +92,8 @@ export async function scanRebuildSource({ db, cfg, audit, domains }, progress = 
           await audit?.write('rebuild-identity-defaulted', { entryId: e.id, domainId });
         }
       }
-      checkBlock(e, file);
+      const issue = entryFormatIssue(e);
+      if (issue) fail(file, issue, e.id);
       entries.push(e);
     }
     if (skipped) tombstoneHits.push({ path: file, skipped });
