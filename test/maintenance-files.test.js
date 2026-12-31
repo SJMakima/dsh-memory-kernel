@@ -4,7 +4,45 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import { candidate, sandbox } from '../fixtures/maintenance.js';
 import { inspectStorage } from '../src/index.js';
-import { parseMarkdownFile } from '../src/storage/md.js';
+import { parseMarkdownFile, writeFileAtomic } from '../src/storage/md.js';
+
+test('I8：原子替换保留文件权限，rename 失败后不残留临时正文', async (t) => {
+  const { root } = await sandbox(t);
+  const dir = path.join(root, 'mode-check');
+  const file = path.join(dir, 'entry.md');
+  await writeFileAtomic(file, '初稿');
+  if (process.platform !== 'win32') assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  await fs.chmod(file, 0o640);
+  const mode = (await fs.stat(file)).mode & 0o777;
+  await writeFileAtomic(file, '保留稿');
+  assert.equal((await fs.stat(file)).mode & 0o777, mode);
+  const rename = t.mock.method(fs, 'rename', async () => {
+    throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+  });
+  try {
+    await assert.rejects(writeFileAtomic(file, '未提交草稿'), { code: 'ENOSPC' });
+  } finally { rename.mock.restore(); }
+  assert.equal(await fs.readFile(file, 'utf8'), '保留稿');
+  assert.deepEqual(await fs.readdir(dir), ['entry.md']);
+});
+
+test('I8：临时文件写入期间原文被外部更新时拒绝覆盖并清理临时文件', async (t) => {
+  const { root } = await sandbox(t);
+  const dir = path.join(root, 'outside-change');
+  const file = path.join(dir, 'entry.md');
+  await writeFileAtomic(file, '原文');
+  const lstat = fs.lstat;
+  let visits = 0;
+  const probe = t.mock.method(fs, 'lstat', async (p, ...args) => {
+    if (p === file && ++visits === 2) await fs.writeFile(file, '来自外部编辑器的内容');
+    return lstat(p, ...args);
+  });
+  try {
+    await assert.rejects(writeFileAtomic(file, '过时的内容'), { code: 'EBUSY' });
+  } finally { probe.mock.restore(); }
+  assert.equal(await fs.readFile(file, 'utf8'), '来自外部编辑器的内容');
+  assert.deepEqual(await fs.readdir(dir), ['entry.md']);
+});
 
 const age = (k, id) => {
   const old = Date.now() - 100 * 864e5;

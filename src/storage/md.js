@@ -329,18 +329,47 @@ export async function readFileSafe(p) {
   }
 }
 
+// POSIX 上仅凭目录权限就能 rename 覆盖只读文件。先检查目标本身，
+// 只把确实不存在的路径当作新文件。不能用临时文件替换符号链接或目录。
+async function markdownTarget(p) {
+  let stat;
+  try { stat = await fs.lstat(p); } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  if (!stat.isFile() || (stat.mode & 0o222) === 0) {
+    throw Object.assign(new Error('EACCES: Markdown 目标只读或不是普通文件'), { code: 'EACCES', path: p });
+  }
+  await fs.access(p, fs.constants.W_OK);
+  return stat;
+}
+
 /** 原子替换：tmp → fsync → rename → fsync(dir)。rename 在同分区上是原子的。 */
 export async function writeFileAtomic(p, content) {
   await fs.mkdir(path.dirname(p), { recursive: true });
+  const prior = await markdownTarget(p);
   const tmp = `${p}.tmp.${process.pid}.${Math.random().toString(36).slice(2)}`;
-  const fh = await fs.open(tmp, 'w');
+  const fh = await fs.open(tmp, 'wx', 0o600);
   try {
-    await fh.writeFile(content, 'utf8');
-    await fh.sync();
-  } finally {
-    await fh.close();
+    try {
+      await fh.writeFile(content, 'utf8');
+      if (prior && process.platform !== 'win32') await fh.chmod(prior.mode & 0o777);
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    // 外部编辑器不受进程内的路径锁约束，提交前复核目标。
+    const current = await markdownTarget(p);
+    if (['dev', 'ino', 'mode', 'size', 'ctimeMs', 'mtimeMs'].some((key) => prior?.[key] !== current?.[key])) {
+      throw Object.assign(new Error('EBUSY: Markdown 目标在写入期间发生变化'), { code: 'EBUSY', path: p });
+    }
+    await fs.rename(tmp, p);
+  } catch (err) {
+    try { await fs.unlink(tmp); } catch (cleanup) {
+      if (cleanup.code !== 'ENOENT') err.cleanupError = cleanup;
+    }
+    throw err;
   }
-  await fs.rename(tmp, p);
   try {
     const dh = await fs.open(path.dirname(p), 'r');
     try { await dh.sync(); } finally { await dh.close(); }
