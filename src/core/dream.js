@@ -329,7 +329,7 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
       write.decShardCount(e.domain_id);      // 唯一允许 -1 的调用点
       archived++;
     }
-    clearVocab();                            // 剔除冷存残留，让词表懒重建
+    clearVocab(db);                          // 剔除本库的冷存残留，让词表懒重建
     return { archived };
   }
 

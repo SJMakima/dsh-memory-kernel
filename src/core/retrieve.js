@@ -12,10 +12,10 @@ import { lazyPersistence, shouldColdArchive } from '../pure/lifecycle.js';
 import { sigmoid } from '../pure/normalize.js';
 import { tokenizeBigram } from '../pure/tokenize.js';
 import { loadEntries } from './entry.js';
-import { getVocab, matchTripleTerms } from './vocab.js';
-import { expandAttributeAliases, synonymExtrasFor } from '../pure/normalize.js';
+import { getVocab, matchTripleTerms, lexiconFor } from './vocab.js';
 
 export function createRetriever({ db, cfg, vec, files, audit, security, domains, write, reranker, transcript, inner, diary, gate }) {
+  const { expandAttributeAliases, synonymExtrasFor } = lexiconFor(cfg);
   const getDomain = (id) => domains.get(id);
   const now = () => Date.now();
 

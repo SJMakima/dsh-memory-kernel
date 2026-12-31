@@ -9,6 +9,7 @@ import {
   GUIDE, trimToBudget, buildDynamicSection, stripHistoricalDynamic, injectDynamic,
 } from '../pure/assembly.js';
 import { rowToEntry } from './entry.js';
+import { lexiconFor } from './vocab.js';
 import { shapeEmotionSeries, EMOTION_ZH } from '../pure/emotion-shape.js';
 
 export function createAssembler({ db, cfg, audit, domains, emotions, gate, security }) {
@@ -116,6 +117,7 @@ export function createAssembler({ db, cfg, audit, domains, emotions, gate, secur
   function dynamicFor(result, recentTurns) {
     const domainId = result.domain?.id;
     return buildDynamicSection({ ...result, domain: result.domain }, recentTurns, (id) => domains.get(id), {
+      attributeKey: lexiconFor(cfg).attributeKey,
       emotionStats: emotionStats(domainId),
       emotionCurve: emotionCurve(domainId, Date.now()),
       transcripts: result.transcripts ?? [],

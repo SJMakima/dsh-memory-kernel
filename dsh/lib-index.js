@@ -247,9 +247,8 @@ export async function apply(ctx, config) {
   const synonymsPath = path.join(root, 'query-synonyms.json');
   try {
     const saved = JSON.parse(await fs.readFile(synonymsPath, 'utf8'));
-    if (Array.isArray(saved) && saved.length) {
+    if (Array.isArray(saved)) {
       kernel.health.applyConfigPatch({ retrieve: { synonymGroups: saved } });
-      setSynonymGroups(saved);
     }
   } catch { /* 没有文件 = 用 DEFAULTS 预置词典 */ }
 

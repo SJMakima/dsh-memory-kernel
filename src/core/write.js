@@ -7,12 +7,12 @@
  *   ③ `entry_triples` 的归一化只发生在 `writeTripleRows` [R-83]
  */
 import { localDate } from '../pure/paths.js';
-import { normalizeValue, subjectKey, attributeKey, literalJaccard, stripDateLike, commonSubstringLength } from '../pure/normalize.js';
+import { normalizeValue, subjectKey, literalJaccard, stripDateLike, commonSubstringLength } from '../pure/normalize.js';
 import { tokenizeBigram } from '../pure/tokenize.js';
 import { lazyPersistence } from '../pure/lifecycle.js';
 import { buildEntry, validateCandidate, upsertEntryRow, loadEntry, loadEntries } from './entry.js';
 import { isValidLink } from './links.js';
-import { extendVocab } from './vocab.js';
+import { extendVocab, lexiconFor } from './vocab.js';
 import { readFileSafe, upsertBlock, hasBlock, countBlocks, writeFileAtomic } from '../storage/md.js';
 import { withFileLock } from '../storage/lock.js';
 import { dbTx } from '../storage/db.js';
@@ -21,6 +21,7 @@ import { createHash } from 'node:crypto';
 import { canonicalJson } from './governance.js';   // R-164.4：候选内容规范化哈希（确认审计四元组）
 
 export function createWritePipe({ db, cfg, vec, files, audit, security, domains }) {
+  const { attributeKey } = lexiconFor(cfg);
   const now = () => Date.now();
 
   /* ─────────────────────── 配额 ─────────────────────── */
@@ -191,7 +192,7 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
         const pending = vec.hasEmbedder && !entry.cold && !task.embedding;
         db.prepare('UPDATE entries SET embedding_pending = ? WHERE id = ?')
           .run(pending ? 1 : 0, entry.id);
-        extendVocab(entry.domain_id, entry.triples);
+        extendVocab(db, entry.domain_id, entry.triples, attributeKey);
         touched.add(task.mdPath);                       // 事务内不做任何文件 IO
       }
     });

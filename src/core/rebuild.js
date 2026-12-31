@@ -2,11 +2,11 @@
  * §9.5 从 Markdown 重建派生层。I2/I5：文件预检、异步嵌入都先跑完，
  * 再用一个同步事务替换派生表。失败回滚时原 entries、分片和召回索引仍是同一代。
  */
-import { subjectKey, attributeKey } from '../pure/normalize.js';
+import { subjectKey } from '../pure/normalize.js';
 import { tokenizeBigram } from '../pure/tokenize.js';
 import { upsertEntryRow } from './entry.js';
 import { dbTx, recreateVecTable } from '../storage/db.js';
-import { clearVocab } from './vocab.js';
+import { clearVocab, lexiconFor } from './vocab.js';
 import { markFtsOptimize } from '../storage/fts-stats.js';
 import { mineCooccurrenceLinks, isValidLink } from './links.js';
 import { scanRebuildSource } from './rebuild-source.js';
@@ -60,6 +60,7 @@ function rebuildLinks(db, now) {
 }
 
 function installSnapshot({ db, vec, vecInfo, cfg }, source, { clean, progress, resetDim, started }) {
+  const { attributeKey } = lexiconFor(cfg);
   const { parsedFiles, entries, tombstoned } = source;
   if (clean) {
     db.exec('DELETE FROM entry_triples; DELETE FROM entries; DELETE FROM vec_shards');
@@ -152,7 +153,7 @@ export async function rebuildAll(ctx, { clean = true, onProgress } = {}) {
     if (vec.enabled) db.exec('DROP TABLE IF EXISTS temp.rebuild_vectors');
   }
   progress('finalize');
-  clearVocab();
+  clearVocab(db);
   markFtsOptimize();
   void audit.write('rebuild-links', links);
   if (tombstoneHits.length) void audit.write('rebuild-tombstoned', { files: tombstoneHits, total: tombstoned.size });

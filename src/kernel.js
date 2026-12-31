@@ -37,8 +37,8 @@ import { createDiary } from './core/diary.js';
 import { rebuildAll } from './core/rebuild.js';
 import { loadEntry } from './core/entry.js';
 import { isSelfContained, classifyIntent } from './pure/ranking.js';
-import { getVocab } from './core/vocab.js';
-import { newUlid, setAttributeAliases, setSynonymGroups } from './pure/normalize.js';
+import { getVocab, lexiconFor } from './core/vocab.js';
+import { newUlid } from './pure/normalize.js';
 import { detectVerified, updateTrustLogit } from './core/security.js';
 import { createEmbeddingWorkerClient } from './core/embedding-client.js';
 import { createLexVecEmbedder } from './adapters/lexvec-embedder.js';
@@ -51,8 +51,7 @@ import { createLlmRouter } from './adapters/llm-router.js';
 
 export async function createKernel(options = {}) {
   const cfg = loadConfig(options.config ?? {});
-  setAttributeAliases(cfg.write.attributeAliases);   // 【冲突治理 §2.2】attribute 同义折叠表生效
-  setSynonymGroups(cfg.retrieve.synonymGroups);       // 【检索增强】查询同义词典生效
+  const { setAttributeAliases, setSynonymGroups } = lexiconFor(cfg);
   await fs.mkdir(cfg.storage.root, { recursive: true });
 
   // 【R-159】单写者契约（可选启用）：锁在 openDatabase 之前拿，失败即抛——

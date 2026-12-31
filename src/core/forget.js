@@ -31,6 +31,7 @@ import { readFileSafe, removeBlock, hasBlock, countBlocks, writeFileAtomic } fro
 import { withFileLock } from '../storage/lock.js';
 import { isColdPath, normalizePath } from '../pure/paths.js';
 import { dbTx } from '../storage/db.js';
+import { clearVocab } from './vocab.js';
 
 const TOMBSTONE_DIR = '.tombstones';
 
@@ -199,6 +200,7 @@ export function createForgetter({ db, cfg, vec, files, audit, write }) {
         db.prepare('DELETE FROM entries WHERE id = ?').run(entryId);
         positions.sqlite = 'deleted';
       });
+      clearVocab(db, domainId);
     } catch (err) {
       degraded = true;
       positions.sqlite = `failed: ${String(err?.message ?? err).slice(0, 120)}`;

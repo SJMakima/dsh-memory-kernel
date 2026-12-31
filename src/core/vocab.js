@@ -6,11 +6,34 @@
  * 【R-86】主体与属性**必须成对归一化**：词表里存 `Preference`、库里存 `preference`，
  *         `tripleSearch` 把 `Preference` 塞进 `attribute IN (...)` 就永不命中。
  */
-import { subjectKey, attributeKey, collapseWs } from '../pure/normalize.js';
+import { subjectKey, createLexicon, collapseWs } from '../pure/normalize.js';
 
-const vocabCache = new Map();
+const vocabByConnection = new WeakMap();
+const dictionaries = new WeakMap();
+
+export function lexiconFor(cfg) {
+  if (!dictionaries.has(cfg)) {
+    dictionaries.set(cfg, createLexicon({
+      attributeAliases: cfg.write.attributeAliases,
+      synonymGroups: cfg.retrieve.synonymGroups,
+    }));
+  }
+  return dictionaries.get(cfg);
+}
+
+function cacheFor(db) {
+  // 只读旁路不会执行写者的 extendVocab，依靠 SQLite 的版本号识别其他连接的提交。
+  const version = db.readonly ? db.pragma('data_version', { simple: true }) : null;
+  let state = vocabByConnection.get(db);
+  if (!state || state.version !== version) {
+    state = { version, domains: new Map() };
+    vocabByConnection.set(db, state);
+  }
+  return state.domains;
+}
 
 export function getVocab(db, domainId) {
+  const vocabCache = cacheFor(db);
   let v = vocabCache.get(domainId);
   if (!v) {
     v = {
@@ -29,8 +52,8 @@ export function getVocab(db, domainId) {
   return v;
 }
 
-export function extendVocab(domainId, triples) {
-  const v = vocabCache.get(domainId);
+export function extendVocab(db, domainId, triples, attributeKey) {
+  const v = vocabByConnection.get(db)?.domains.get(domainId);
   if (!v) return;
   for (const t of triples) {
     v.subjects.add(subjectKey(t.subject));
@@ -39,9 +62,9 @@ export function extendVocab(domainId, triples) {
 }
 
 /** dream 后清空该域，让它懒重建（剔除冷存残留）。 */
-export function clearVocab(domainId) {
-  if (domainId === undefined) vocabCache.clear();
-  else vocabCache.delete(domainId);
+export function clearVocab(db, domainId) {
+  if (domainId === undefined) vocabByConnection.delete(db);
+  else vocabByConnection.get(db)?.domains.delete(domainId);
 }
 
 /**
