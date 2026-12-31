@@ -30,7 +30,8 @@ const record = (name, ok, detail = '') => {
 /* ① 全量测试独立复跑（与 npm test 同形：node --test 默认发现；输出 TAP 解析计数） */
 // 【人工评审】门禁必须可复现：默认并发下 phase1 墙钟 <200ms 断言与 root-lock 用例会随机红
 //（单文件跑全绿）——门禁跑串行，牺牲时长换确定性；npm test 不变（开发期仍并发）。
-const t = spawnSync(process.execPath, ['--test', '--test-concurrency=1'], {
+// Node 22/24 的默认报告格式不同。明确请求 TAP，并独立核对子进程退出状态。
+const t = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--test-concurrency=1'], {
   cwd: project,
   encoding: 'utf8',
   maxBuffer: 64 * 1024 * 1024,
@@ -44,8 +45,8 @@ const todo = num(/^# todo (\d+)/m);
 const cancelled = num(/^# cancelled (\d+)/m);
 record(
   `全量测试复跑：${pass} pass`,
-  pass > 0 && fail === 0,
-  fail > 0 ? `${fail} fail（见上方 TAP 输出定位用例）` : '',
+  t.status === 0 && pass > 0 && fail === 0,
+  t.status === 0 && pass > 0 && fail === 0 ? '' : `exit=${t.status}, fail=${fail} ${t.error?.message ?? ''}`,
 );
 const noSkips = skipped === 0 && todo === 0 && cancelled === 0;
 record(
@@ -53,11 +54,7 @@ record(
   noSkips,
   noSkips ? '' : `skipped=${skipped} todo=${todo} cancelled=${cancelled}——安全测试被跳过等于没跑，门禁拒绝`,
 );
-if (fail > 0) {
-  for (const line of tap.split('\n')) {
-    if (/^not ok /.test(line)) console.error('   ' + line.trim());
-  }
-}
+if (t.status !== 0 || fail !== 0 || pass <= 0 || !noSkips) console.error(tap);
 
 /* ② 门面边界断言 */
 const facade = spawnSync(process.execPath, ['scripts/check-facade.mjs'], { cwd: project, encoding: 'utf8' });
@@ -74,7 +71,7 @@ for (const zipPath of process.argv.slice(2)) {
   // `.sha256.txt` = 整包哈希 sidecar（传输校验用，GitHub Release 资产）。
   const listPath = abs + '.manifest.sha256.txt';
   if (!fs.existsSync(abs)) { record(`发布包 ${path.basename(abs)}`, false, '文件不存在'); continue; }
-  if (!fs.existsSync(listPath)) { record(`发布包 ${path.basename(abs)}`, false, '缺 .sha256.txt 清单，拒绝无清单发布'); continue; }
+  if (!fs.existsSync(listPath)) { record(`发布包 ${path.basename(abs)}`, false, '缺 .manifest.sha256.txt 清单，拒绝无清单发布'); continue; }
 
   const expected = new Map();
   for (const line of fs.readFileSync(listPath, 'utf8').split('\n').filter(Boolean)) {
@@ -92,12 +89,20 @@ for (const zipPath of process.argv.slice(2)) {
   }
 
   // 包内逐文件重算（不依赖外部 unzip 库：用 python zipfile，与打包端同源）
-  const py = spawnSync('python', ['-c', `
+  const py = spawnSync('python', ['-X', 'utf8', '-c', `
 import sys, zipfile, hashlib
 z = zipfile.ZipFile(sys.argv[1])
+names = set()
 for info in z.infolist():
-    print(hashlib.sha256(z.read(info.filename)).hexdigest() + '  ' + info.filename)
+    if info.is_dir(): continue
+    if info.filename in names: raise ValueError('duplicate file in archive')
+    names.add(info.filename)
+    print(hashlib.sha256(z.read(info)).hexdigest() + '  ' + info.filename)
 `, abs], { encoding: 'utf8' });
+  if (py.status !== 0 || !expected.size) {
+    record(`发布包 ${path.basename(abs)}`, false, py.status !== 0 ? '无法完整读取 ZIP' : '清单没有文件记录');
+    continue;
+  }
   const actual = new Map((py.stdout ?? '').split('\n').filter(Boolean).map((l) => {
     l = l.replace(/\r$/, '');
     const i = l.indexOf('  ');

@@ -22,7 +22,11 @@ jobs:
           node-version: ${{ matrix.node-version }}
       - name: Install dependencies (prebuilt native modules)
         run: npm ci
-      - name: Test suite (331+ cases, serial like the release gate to avoid wall-clock flake)
-        run: node --test --test-concurrency=1 && node scripts/check-facade.mjs
-      - name: Privacy red lines (gate: failure must exit non-zero)
+      - name: Stage plugin and run serial tests, facade checks and deployment comparison
+        env:
+          DSH_PLUGIN_DIR: ${{ runner.temp }}/dsh-plugin
+        run: |
+          node scripts/sync-to-dsh.mjs --stage "$DSH_PLUGIN_DIR"
+          npm run verify:release
+      - name: Privacy checks
         run: npm run eval:privacy
