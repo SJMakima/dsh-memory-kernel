@@ -270,7 +270,7 @@ export async function createKernel(options = {}) {
         const result = await rebuildAll({ db, cfg, files, vec, vecInfo, audit, domains });
         if (!db.prepare('SELECT 1 FROM diary LIMIT 1').get()) result.diary = await replayDiaries();
         await audit.dream({ event: 'bootstrap-rebuild', ...result });
-      } else if (vecInfo.dimMismatch && !embedder) {
+      } else if (vecInfo.dimMismatch && !vec.enabled) {
         // 无嵌入后端的旁路实例（导入器/CLI）撞上维度不匹配：**绝不能重建**——重建 = 把库里
         // 的真向量按错误维度洗成空（不可逆数据丢失）。降级为本实例禁用向量路（写入不带向量、
         // 检索走三路），mismatch 留给带正确后端的宿主实例处理。

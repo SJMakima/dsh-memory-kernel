@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { candidate, sandbox } from '../fixtures/maintenance.js';
 import { createHashEmbedder } from '../src/adapters/hash-embedder.js';
+import { withFileLock } from '../src/storage/lock.js';
 
 const total = (k) => k.db.prepare('SELECT total_changes() AS n').get().n;
 
@@ -53,7 +54,8 @@ test('I6：旁路嵌入维度不同只能降级，不能自动重建写者的索
   assert.equal(r.vec.enabled, false);
   assert.equal((await r.search({ sessionId: 'demo:a', query: '全文检索' })).entries.length, 1);
   assert.equal(k.db.prepare('SELECT dim FROM model_meta').get().dim, 32);
-  assert.equal(k.db.prepare('SELECT length(embedding) AS n FROM entries_vec').get().n, 128);
+  if (k.vec.enabled) assert.equal(k.db.prepare('SELECT length(embedding) AS n FROM entries_vec').get().n, 128);
+  else assert.equal(k.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'entries_vec'").get(), undefined);
 });
 
 test('I10：并发 close 等同一次关闭，资源收完前一直持有 writer.lock', async (t) => {
@@ -76,23 +78,16 @@ test('I10：并发 close 等同一次关闭，资源收完前一直持有 writer
 
 test('I5/I8：重建先等已获准写入，窗口内新写入在落盘前被拒绝', async (t) => {
   const slow = Promise.withResolvers();
-  const started = Promise.withResolvers();
-  const embedder = createHashEmbedder(32);
-  const embed = embedder.embed;
-  embedder.embed = async (texts) => {
-    started.resolve();
-    await slow.promise;
-    return embed(texts);
-  };
-  const { k } = await sandbox(t, { embedder });
+  const { k } = await sandbox(t);
+  const file = await k.files.markdownPath({ domain_id: 'demo', recorded_at: Date.now() });
+  const held = withFileLock(file, () => slow.promise);
   const first = k.remember(candidate('重建前已经获准的写入'));
-  await started.promise;
   const rebuilding = k.rebuild();
   try {
     assert.throws(() => k.memory.write.confirmReject('pending'), /rebuild/);
     assert.throws(() => k.lifecycle.dream(), /rebuild/);
   } finally { slow.resolve(); }
-  const [{ entry }, report] = await Promise.all([first, rebuilding]);
+  const [{ entry }, report] = await Promise.all([first, rebuilding, held]);
   assert.equal(report.entries, 1);
   assert.equal(k.db.prepare('SELECT id FROM entries').get().id, entry.id);
   assert.equal(k.db.prepare('SELECT COUNT(*) AS n FROM files').get().n, 1);

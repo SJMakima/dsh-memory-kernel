@@ -30,3 +30,9 @@ jobs:
           npm run verify:release
       - name: Privacy checks
         run: npm run eval:privacy
+      - name: Check SQLite-only operation without optional vector packages
+        if: matrix.node-version == 24
+        run: |
+          npm ci --omit=optional
+          node --test --test-concurrency=1 test/maintenance*.test.js
+          npm run eval:privacy

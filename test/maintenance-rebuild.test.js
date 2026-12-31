@@ -111,6 +111,18 @@ test('I5：切换向量维度失败保留旧表和元数据，成功时缓存与
   await k.close();
   const opts = { embedder: createHashEmbedder(64), config: { embedding: { dim: 64 } } };
   await fs.writeFile(file, md.replace(/^observed_at: .+$/m, 'observed_at: broken'));
+  if (!k.vec.enabled) {
+    // 精简安装无向量表，更换嵌入器不得触发自动重建。手工重建仍应拦截损坏的来源。
+    const disabled = await open(opts);
+    assert.equal(disabled.vec.enabled, false);
+    assert.equal(disabled.db.prepare('SELECT dim FROM model_meta').get().dim, 32);
+    await assert.rejects(disabled.rebuild(), /Markdown/);
+    assert.equal(disabled.db.prepare('SELECT embedding_pending FROM entries').get().embedding_pending, 1);
+    await fs.writeFile(file, md);
+    assert.equal((await disabled.rebuild()).entries, 1);
+    assert.equal((await disabled.dream()).steps.s9b.skipped, 'vec-disabled');
+    return;
+  }
   await assert.rejects(open(opts), /Markdown/);
   const same = await open();
   assert.equal(same.db.prepare('SELECT dim FROM model_meta').get().dim, 32);
@@ -121,4 +133,19 @@ test('I5：切换向量维度失败保留旧表和元数据，成功时缓存与
   assert.equal(next.db.prepare('SELECT dim FROM model_meta').get().dim, 64);
   assert.equal(next.db.prepare('SELECT length(embedding) AS n FROM entries_vec').get().n, 64 * 4);
   assert.equal(next.db.prepare('SELECT count(*) AS n FROM embedding_cache WHERE length(embedding) != dim * 4').get().n, 0);
+});
+
+test('向量分片全量对账能补回缺失的域，缺少可选扩展时整轮维护仍可完成', async (t) => {
+  const { k } = await sandbox(t);
+  await k.remember(candidate('长途旅行准备的物品清单'));
+  k.db.exec('DELETE FROM vec_shards');
+  const r = await k.dream();
+  if (k.vec.enabled) {
+    assert.equal(k.vec.shardCount('demo'), 1);
+    assert.deepEqual(r.steps.s9b.drift, [{ domainId: 'demo', recorded: 0, actual: 1 }]);
+  } else {
+    assert.equal(r.steps.s9b.skipped, 'vec-disabled');
+    assert.equal(k.vec.shardCount('demo'), 0);
+  }
+  assert.equal((await k.search({ sessionId: 'demo:a', query: '物品清单' })).entries.length, 1);
 });

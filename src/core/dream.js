@@ -366,6 +366,8 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
    */
   function step9bReconcileShards(touchedDomainIds) {
     if (!cfg.dream.steps.reconcileShards) return { skipped: 'disabled' };
+    if (!vec.enabled) return { skipped: 'vec-disabled' };
+    if (!vec.canPartition) return { skipped: 'per-domain-tables' };
     const full = dreamCount === 1 || dreamCount % cfg.dream.reconcileFullEveryNDreams === 0;
     if (!full && touchedDomainIds.length === 0) return { scope: 'none' };
 
@@ -373,9 +375,10 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
     const rows = db.prepare(`SELECT domain_id, COUNT(*) AS n FROM entries_vec ${scope} GROUP BY domain_id`)
       .all(...(full ? [] : touchedDomainIds));
     const truth = new Map(rows.map((r) => [r.domain_id, r.n]));
-    const targets = full
+    const targets = new Set(full
       ? db.prepare('SELECT domain_id FROM vec_shards').all().map((r) => r.domain_id)
-      : touchedDomainIds;
+      : touchedDomainIds);
+    for (const id of truth.keys()) targets.add(id);
 
     const drift = [];
     for (const id of targets) {
@@ -383,7 +386,9 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
       const cur = vec.shardCount(id);
       if (n !== cur) {
         drift.push({ domainId: id, recorded: cur, actual: n });
-        db.prepare('UPDATE vec_shards SET vector_count = ?, updated_at = ? WHERE domain_id = ?').run(n, Date.now(), id);
+        db.prepare(`INSERT INTO vec_shards(domain_id, vector_count, updated_at) VALUES (?, ?, ?)
+                    ON CONFLICT(domain_id) DO UPDATE SET vector_count = excluded.vector_count,
+                      updated_at = excluded.updated_at`).run(id, n, Date.now());
       }
     }
     for (const d of drift) audit.shardDrift(d);

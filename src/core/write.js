@@ -187,8 +187,8 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
         const d = vec.upsert(entry, task.embedding);
         bumpShardCount(entry.domain_id, d);
         // §18：这次没拿到向量（模型未就绪 / RPC 超时）→ 标 pending，留给补嵌扫回来。
-        // 向量路整个关掉（没 embedder）时不标，否则 pending 永远清不掉，日志里全是幽灵条目。
-        const pending = vec.enabled && !entry.cold && !task.embedding;
+        // 有模型但缺可选扩展时保留补嵌任务。显式禁用模型时不积压新任务。
+        const pending = vec.hasEmbedder && !entry.cold && !task.embedding;
         db.prepare('UPDATE entries SET embedding_pending = ? WHERE id = ?')
           .run(pending ? 1 : 0, entry.id);
         extendVocab(entry.domain_id, entry.triples);

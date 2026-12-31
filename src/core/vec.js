@@ -309,7 +309,8 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
    * 删不掉的那条向量会永远留在 KNN 结果里（表现为"召回里混着已删除的 id"）。
    */
   function remove(entryId, domainId) {
-    if (!enabled) return;
+    // 没有嵌入模型时，已存在的向量仍要随遗忘和冷存一起移除。
+    if (!vec.enabled) return;
     if (!vec.canPartition) {
       const table = domainId ? safeTable(domainId) : null;
       if (table) {
@@ -384,7 +385,8 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
   }
 
   return {
-    enabled, dim, embedTexts, embedQuery, search, upsert, remove, shardCount, isReady,
+    enabled, dim, hasEmbedder: Boolean(embedder), canPartition: vec.canPartition,
+    embedTexts, embedQuery, search, upsert, remove, shardCount, isReady,
     mode, resetIndex, clearStorage,
     indexStats: () => memIndex.stats(),
   };
