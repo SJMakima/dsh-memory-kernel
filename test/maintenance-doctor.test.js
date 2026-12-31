@@ -11,6 +11,17 @@ import { inspectStorage } from '../src/index.js';
 const bin = fileURLToPath(new URL('../bin/dsh-memory.js', import.meta.url));
 const check = (root) => promisify(execFile)(process.execPath, [bin, 'doctor', '--root', root]);
 
+test('doctor：正文和敏感级别相同但来源会话变化时也要告警，报告不带会话值', async (t) => {
+  const { k, root } = await sandbox(t);
+  await k.remember(candidate('只允许原会话查看的空闲时间', { sensitivity: 'private' }));
+  k.db.exec("UPDATE entries SET provenance = json_set(provenance, '$.session_id', 'demo:other-session')");
+  const r = await inspectStorage(root);
+  assert.deepEqual(r.issues.map((i) => i.code), ['entry-drift']);
+  assert.doesNotMatch(JSON.stringify(r), /other-session|demo:a|空闲时间/);
+  await k.rebuild();
+  assert.deepEqual((await inspectStorage(root)).issues, []);
+});
+
 test('doctor：路径写错、无库和损坏库均不初始化存储，命令行失败有退出码', async (t) => {
   const { root } = await sandbox(t);
   const absent = path.join(root, '不存在的资料夹');

@@ -4,6 +4,7 @@
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import Database from 'better-sqlite3';
 import { normalizePath } from '../pure/paths.js';
 import { tokenizeBigram } from '../pure/tokenize.js';
@@ -12,6 +13,19 @@ import { scanRebuildSource } from './rebuild-source.js';
 async function exists(file) {
   try { await fs.access(file); return true; }
   catch (err) { if (err.code === 'ENOENT') return false; throw err; }
+}
+
+function matchesSource(row, entry) {
+  try {
+    const ref = JSON.parse(row.source_ref);
+    const prov = JSON.parse(row.provenance);
+    return ref.adapter_id === entry.source_ref.adapter_id && ref.locator === entry.source_ref.locator
+      && prov.session_id === entry.provenance.session_id
+      && (prov.source_content_hash ?? '') === entry.provenance.source_content_hash
+      && isDeepStrictEqual(prov.message_ids ?? [], entry.provenance.message_ids)
+      && isDeepStrictEqual(prov.confirm, entry.provenance.confirm)
+      && isDeepStrictEqual(JSON.parse(row.evidence_links), entry.evidence_links);
+  } catch { return false; }
 }
 
 export async function inspectStorage(root) {
@@ -61,20 +75,23 @@ export async function inspectStorage(root) {
     }
     issue('file-drift', changed + files.size, '文件增删或校验值变化，核实 Markdown 是否完整。');
 
-    const rows = new Map(db.prepare(`SELECT id, domain_id, text, topic_tags, triples, sensitivity, identity_scope,
+    const rows = new Map(db.prepare(`SELECT id, domain_id, entry_type, text, topic_tags, triples, sensitivity, identity_scope,
+      source_ref, provenance, evidence_links, signature, signature_key_id,
       shareable, archived_topic, superseded_by, cold FROM entries`).all().map((e) => [e.id, e]));
     report.index = { entries: rows.size };
     let mismatch = 0;
     for (const e of entries) {
       const r = rows.get(e.id);
       if (!r || r.domain_id !== e.domain_id || r.text !== e.text || Boolean(r.cold) !== e.cold
+        || r.entry_type !== e.entry_type || !matchesSource(r, e)
+        || r.signature !== (e.signature ?? null) || r.signature_key_id !== (e.signature_key_id ?? null)
         || r.topic_tags !== JSON.stringify(e.topic_tags) || r.triples !== JSON.stringify(e.triples)
         || r.sensitivity !== e.sensitivity || r.identity_scope !== e.identity_scope
         || Boolean(r.shareable) !== e.shareable || Boolean(r.archived_topic) !== e.archived_topic
         || r.superseded_by !== e.superseded_by) mismatch++;
       rows.delete(e.id);
     }
-    issue('entry-drift', mismatch + rows.size, '记忆内容或可见性与索引不一致，请先核实来源和权限。');
+    issue('entry-drift', mismatch + rows.size, '记忆内容、来源或可见性与索引不一致，请先核实来源和权限。');
 
     const expected = new Map(entries.map((e) => [e.id, e]));
     let ftsDrift = 0;
