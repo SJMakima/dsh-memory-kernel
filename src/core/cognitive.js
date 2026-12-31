@@ -451,7 +451,7 @@ export function createCognitive({ db, cfg, audit, domains, gate }) {
         createdAt: row.created_at,
       });
     }
-    if (staleIds.length) materializeStale(staleIds);
+    if (staleIds.length && !db.readonly) materializeStale(staleIds);
     return { objects: out.filter((o) => o.status === 'active'), staleCount: staleIds.length };
   }
 

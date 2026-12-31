@@ -16,7 +16,7 @@ import path from 'node:path';
 
 const TAIL_BYTES = 64 * 1024;
 
-export function createAudit(root) {
+export function createAudit(root, { readonly = false } = {}) {
   const dir = path.join(root, 'audit');
   let ready = null;
   const chains = new Map();
@@ -27,6 +27,7 @@ export function createAudit(root) {
   };
 
   function write(name, payload) {
+    if (readonly) return Promise.resolve();
     const file = path.join(dir, `${name}.log`);
     const line = `${JSON.stringify({ ts: new Date().toISOString(), channel: name, payload })}\n`;
     const prev = chains.get(file) ?? Promise.resolve();

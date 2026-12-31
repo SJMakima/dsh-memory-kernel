@@ -88,7 +88,7 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
         const v = vectors?.[j];
         if (!v || v.length !== dim) return;
         out[idx] = v;
-        cachePut.run(sha256(texts[idx]), Buffer.from(v.buffer, v.byteOffset, v.byteLength), cfg.embedding.model, dim);
+        if (!db.readonly) cachePut.run(sha256(texts[idx]), Buffer.from(v.buffer, v.byteOffset, v.byteLength), cfg.embedding.model, dim);
       });
     } catch {
       // 嵌入失败 → 该轮无向量；调用方按"模型未就绪"降级，日志标 vec:not-ready
@@ -122,6 +122,8 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
    * 绝不在失败时返回 [] —— 那会被上层读成"向量路没有命中"，把召回静默吃掉。
    */
   function memSearch(q, domainId, k) {
+    // 旁路不能看到另一连接对本进程缓存的增删，直接查询当前 SQLite 快照。
+    if (db.readonly) return null;
     if (!memIndex.enabled) return null;
     if (memRefused.has(domainId)) return null;
     if ((memRetry.get(domainId) ?? 0) >= MEM_RETRY_MAX) return null;

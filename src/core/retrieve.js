@@ -532,8 +532,8 @@ export function createRetriever({ db, cfg, vec, files, audit, security, domains,
     }
 
     // 7. 命中回报：只记事件，不动 trust / persistence
-    write.recordActivations(top.map((t) => t.e.id), 'retrieval', t0);    // 【R-80】retrieval_log 的唯一消费方是 applyVerified；P1 verifiedEnabled=false 时不写
-    if (cfg.trust.verifiedEnabled) {
+    if (!db.readonly) write.recordActivations(top.map((t) => t.e.id), 'retrieval', t0);
+    if (!db.readonly && cfg.trust.verifiedEnabled) {
       db.prepare('INSERT OR REPLACE INTO retrieval_log(request_id, domain_id, entry_ids, created_at) VALUES (?, ?, ?, ?)')
         .run(req.requestId, domain.id, JSON.stringify(top.map((t) => t.e.id)), t0);
     }
