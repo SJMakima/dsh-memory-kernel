@@ -165,7 +165,7 @@ export const DEFAULTS = {
   // 改它必须升 cognitive.js 的 RULE_VERSION，热改无效——这是"代码变了版本号必须变"的纪律）。
   cognitive: {
     l2: {
-      minEntries: 3,     // 同一 subjectKey×topicTag 的事实数 ≥ 此值才聚合成 L2 场景（AR-03 阈值 N 的 MVP 取值）
+      minEntries: 3,     // 同一 subjectKey×topicTag 的独立来源条目数达标才聚合成 L2 场景
     },
     l3: {
       // 【AR-06 · r3 冻结】L3-floor 硬下限、无例外：null = 隐私评估未定值 → L3 不生产
@@ -265,7 +265,7 @@ export const DEFAULTS = {
   // （默认 false = 成对隐私：private 只在产生它的那段对话里可见，owner 换个会话也看不见）。
   privacy: {
     ownerIds: [],                    // 说话人白名单（多平台账号 ID）；空 = 不启用 speaker 闸（单人 web 场景）
-    crossSessionSensitivity: false,  // 是否允许 private 跨会话召回（默认关：隐私靠不可见，不靠自觉）
+    crossSessionSensitivity: false,  // 仅允许 shared 跨会话；private 始终限来源会话
     nonOwnerSeesShared: false,       // 非 owner 发言的 turn 能否召回 shared 档
   },
 

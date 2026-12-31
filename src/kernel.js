@@ -246,7 +246,7 @@ export async function createKernel(options = {}) {
     assembler = createAssembler({ db, cfg, audit, domains, emotions, gate, security });
     // 【R-164.2】认知派生层：L2 场景派生 MVP（纯函数全量重算，AD-01/05/06 见 cognitive.js 文件头）。
     // 【R-164.4】注入 domains/gate：inspectFor 的域路由（I13）与来源闭包可见性判定与检索同源。
-    cognitive = createCognitive({ db, cfg, audit, domains, gate });
+    cognitive = createCognitive({ db, cfg, audit, domains, gate, security });
 
     // P0b：LLM 注入式接入（transport 见 adapters/llm-chat.js）。不注入就没有 extract 入口，
     // remember（手写候选）照常可用 —— 两条入口共用同一条落盘管线。

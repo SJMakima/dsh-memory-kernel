@@ -23,6 +23,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { subjectKey } from '../pure/normalize.js';
+import { rowToEntry } from './entry.js';
 import { canonicalJson, sha256Hex, governanceVersion, captureGv, gvStillValid, sourceSetHash } from './governance.js';
 
 /**
@@ -33,7 +34,8 @@ import { canonicalJson, sha256Hex, governanceVersion, captureGv, gvStillValid, s
  *   归 R_v 不归 G_v），任何热改都会改变 currentRuleVersion(cfg) → 旧派生对象经 I14
  *   全量失效 → 下次重建按新参数换版本。"开发者记得升版本"不再是正确性依赖。
  */
-export const RULE_CODE = 'cog-rules/1.2';
+// 1.3：按独立条目计数，话题与来源参与失效，派生关系和访问范围在读取时复核。
+export const RULE_CODE = 'cog-rules/1.3';
 /** 兼容导出：规则代码版本（不含参数指纹）。row.rule_version 一律用 currentRuleVersion。 */
 export const RULE_VERSION = RULE_CODE;
 
@@ -54,11 +56,12 @@ const DERIVED_EDGE_SOURCE = 'cognitive';
 
 /** 敏感度档位序（AR-01/02 单调基底，§6.2）。 */
 const SENSITIVITY_RANK = { normal: 0, sensitive: 1, restricted: 2 };
+const SOURCE_LEVEL = new Map([['normal', 0], ['sensitive', 1], ['restricted', 2], ['shared', 1], ['private', 2]]);
 
 /** AR-05 兜底 + AR-01/02 单调继承：派生敏感度 = 来源最高档（L2 无层下限，L3-floor 是 R-164.3 的事）。 */
 function inheritSensitivity(sensitivities) {
   let rank = 0;
-  for (const s of sensitivities) rank = Math.max(rank, SENSITIVITY_RANK[s] ?? 0);
+  for (const s of sensitivities) rank = Math.max(rank, SOURCE_LEVEL.get(s) ?? 2);
   return Object.keys(SENSITIVITY_RANK).find((k) => SENSITIVITY_RANK[k] === rank) ?? 'normal';
 }
 
@@ -73,7 +76,7 @@ function buildScenariosPure({ rows, minEntries, now }) {
   for (const r of rows) {
     const sk = subjectKey(r.subject);
     if (!sk) continue;
-    const tags = (r.topicTags?.length ? [...r.topicTags].sort() : ['']);
+    const tags = r.topicTags?.length ? [...new Set(r.topicTags)].sort() : [''];
     for (const tag of tags) {
       const key = `${sk}\u0000${tag}`;
       if (!groups.has(key)) groups.set(key, []);
@@ -83,7 +86,8 @@ function buildScenariosPure({ rows, minEntries, now }) {
 
   const out = [];
   for (const [key, sources] of groups) {
-    if (sources.length < minEntries) continue;
+    const distinct = new Map(sources.map((s) => [s.id, s]));
+    if (distinct.size < minEntries) continue;
     // 确定性排序：一切集合先排稳定序，再进 payload / hash（T15：不依赖插入顺序）
     sources.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     const [sk, tag] = key.split('\u0000');
@@ -99,11 +103,11 @@ function buildScenariosPure({ rows, minEntries, now }) {
     out.push({
       logicalKey: `L2:${sk}:${tag}`,
       payload,
-      sources: sources.map((s) => s.id),
+      sources: [...distinct.keys()].sort(),
       sensitivity: inheritSensitivity(sources.map((s) => s.sensitivity)),
       // confidence：确定性描述指标（来源数量 / 信任后验均值），不参与准入（§4.5）
-      confidence: Math.min(1, sources.length / (minEntries * 2)) *
-        (sources.reduce((acc, s) => acc + Math.exp(s.trustPosterior ?? 0), 0) / sources.length),
+      confidence: Math.min(1, distinct.size / (minEntries * 2)) *
+        ([...distinct.values()].reduce((acc, s) => acc + 1 / (1 + Math.exp(-s.trustPosterior)), 0) / distinct.size),
       computedAt: now,
     });
   }
@@ -156,14 +160,50 @@ function buildPersonasPure({ scenarios, minScenarios, floor, now }) {
 /**
  * 认知派生子系统。deps 全部显式注入（与 access-gate 同风格，不私持内核引用）。
  */
-export function createCognitive({ db, cfg, audit, domains, gate }) {
+export function createCognitive({ db, cfg, audit, domains, gate, security }) {
   const now = () => Date.now();
+  const transcriptById = db.prepare('SELECT session_id, domain_id FROM transcript WHERE id = ?');
+  const sourceById = db.prepare('SELECT * FROM entries WHERE id = ?');
+  const objectById = db.prepare('SELECT * FROM derived_objects WHERE id = ?');
+  const edges = db.prepare(`SELECT linked_id FROM entry_links WHERE entry_id = ?
+    AND type = 'derived-from' AND source = 'cognitive' ORDER BY linked_id`);
+
+  function resolveMessage(mid, sessionId, domainId) {
+    const id = Number(mid);
+    const row = Number.isSafeInteger(id) && id > 0 && String(id) === String(mid) ? transcriptById.get(id) : null;
+    return { messageId: mid, found: !!row, sessionMatched: !!row && row.session_id === sessionId,
+      domainMatched: !!row && row.domain_id === domainId };
+  }
+
+  // 派生和读取复用同一证据判定，避免 L0 被清理后已有画像继续作为有效结果返回。
+  function liveSource(row, domainId) {
+    if (!row || row.domain_id !== domainId || row.cold || row.archived_topic || row.superseded_by != null) return false;
+    const entry = rowToEntry(row);
+    const p = entry.provenance;
+    if (!Array.isArray(p?.message_ids) || typeof p.session_id !== 'string') return false;
+    if (!SOURCE_LEVEL.has(entry.sensitivity)) return false;
+    if (security && !security.verifyEntrySignature(entry, (id) => domains.get(id))) return false;
+    if (!p.message_ids.length) return !!(entry.source_ref?.adapter_id && entry.source_ref?.locator);
+    if (!p.session_id) return false;
+    return p.message_ids.every((mid) => {
+      const r = resolveMessage(mid, p.session_id, domainId);
+      return r.sessionMatched && r.domainMatched;
+    });
+  }
+
+  function sourcesIntact(id, sourceIds) {
+    if (!Array.isArray(sourceIds) || !sourceIds.length || !sourceIds.every((v) => typeof v === 'string')) return false;
+    const actual = edges.all(id);
+    return actual.length === sourceIds.length && actual.every((item, i) => item.linked_id === sourceIds[i]);
+  }
 
   /** 单个来源条目的内容版本哈希（§4.6：来源内容修改必须反映进 sourceSetHash）。 */
   function sourceContentHash(row) {
+    const entry = rowToEntry(row);
     return sha256Hex(canonicalJson({
-      text: row.text, triples: row.triples, sensitivity: row.sensitivity,
-      superseded_by: row.superseded_by, cold: row.cold,
+      domain: row.domain_id, text: row.text, triples: entry.triples, topicTags: entry.topic_tags,
+      sensitivity: row.sensitivity, provenance: entry.provenance, source: entry.source_ref,
+      superseded_by: row.superseded_by, cold: row.cold, archived: row.archived_topic,
     }));
   }
 
@@ -174,22 +214,8 @@ export function createCognitive({ db, cfg, audit, domains, gate }) {
    * 排除出 S_live（孤证不参与派生）。message_ids 为空 = manual 直写语义（sourceRef 背书），合法。
    */
   function readLiveSources(domainId) {
-    const rows = db.prepare(`
-      SELECT e.id, e.domain_id, e.text, e.triples, e.topic_tags, e.sensitivity,
-             e.provenance, e.superseded_by, e.cold, e.trust_posterior_logit
-      FROM entries e WHERE e.domain_id = ? AND e.cold = 0 AND e.superseded_by IS NULL
-    `).all(domainId);
-    const tById = db.prepare(`SELECT id, session_id FROM transcript WHERE id = ?`);
-    return rows.filter((r) => {
-      let prov;
-      try { prov = JSON.parse(r.provenance); } catch { return false; }        // provenance 损坏 → 不参与
-      const ids = Array.isArray(prov?.message_ids) ? prov.message_ids : [];
-      if (!ids.length) return true;                                           // manual 直写：sourceRef 背书
-      return ids.every((mid) => {
-        const t = tById.get(Number(mid));
-        return !!t && t.session_id === prov.session_id;                       // L0 回链：id + session 双匹配
-      });
-    });
+    return db.prepare(`SELECT * FROM entries WHERE domain_id = ? AND cold = 0
+      AND archived_topic = 0 AND superseded_by IS NULL`).all(domainId).filter((r) => liveSource(r, domainId));
   }
 
   /** 把 entry 行展平成 F() 输入（一行一事实：多 triple 拆多行，与 write.js 落库对偶）。 */
@@ -221,13 +247,18 @@ export function createCognitive({ db, cfg, audit, domains, gate }) {
    * 全量重建（AD-01）。域列表显式给（不隐式全域）。
    * 激活前复核 G_v（§7.4）：不等 → 丢弃本次结果抛 { code:'gv-changed' }，调用方重试。
    */
-  async function rebuild({ domainIds, now: at } = {}) {
+  async function runRebuild({ domainIds, now: at } = {}, fromScratch = false) {
     // 阈值/下限每次 rebuild 现读（config 注册为 hot）；R_v 含参数指纹——热改即全量失效（P1-01 修复）
     const rv = currentRuleVersion(cfg);
     const minEntries = cfg.cognitive?.l2?.minEntries ?? 3;
     const l3Floor = cfg.cognitive?.l3?.floor ?? null;
     const l3MinScenarios = cfg.cognitive?.l3?.minScenarios ?? 2;
-    const domains = domainIds ?? db.prepare('SELECT DISTINCT domain_id FROM entries').all().map((r) => r.domain_id);
+    if (domainIds !== undefined && !Array.isArray(domainIds)) throw new TypeError('domainIds must be an array');
+    const domains = domainIds ? [...new Set(domainIds)] : db.prepare(
+      'SELECT domain_id FROM entries UNION SELECT domain_id FROM derived_objects').all().map((r) => r.domain_id);
+    if (![minEntries, l3MinScenarios].every((n) => Number.isSafeInteger(n) && n > 0)) {
+      throw new RangeError('cognitive: minEntries 和 minScenarios 必须是正整数');
+    }
     if (!domains.length) return { domains: [], activated: [], kept: [], retired: [], gvChanged: false };
     const gv = captureGv(cfg);
     const ts = at ?? now();
@@ -284,6 +315,19 @@ export function createCognitive({ db, cfg, audit, domains, gate }) {
     function activate(c, layer) {
       activatedKeys.add(c.logicalKey);
       const existing = getPredecessor.get(c.logicalKey);
+      const ids = [...c.sources].sort();
+      // 逻辑摘要相同还要检查本代物理来源与边；L2 替代后 L3 不能沿用失效 ID。
+      if (existing?.status === 'active' && existing.layer === layer && existing.domain_id === c.domainId
+        && existing.output_hash === c.outputHash && existing.payload === JSON.stringify(c.payload)
+        && existing.source_set_hash === c.sourceSetHash && existing.sources === JSON.stringify(ids)
+        && existing.sensitivity === c.sensitivity && existing.rule_version === rv
+        && existing.governance_version === gv.version && sourcesIntact(existing.id, ids)) {
+        result.kept.push(c.logicalKey);
+        if (existing.confidence !== c.confidence) {
+          db.prepare('UPDATE derived_objects SET confidence = ? WHERE id = ?').run(c.confidence, existing.id);
+        }
+        return existing.id;
+      }
       const id = `derived-${randomUUID()}`;
       if (existing) {                             // 版本替代：staging → active，旧版本 → retired（§7.3）
         retire.run(id, existing.id);   // 参数序：SET superseded_by = 新id WHERE id = 旧id
@@ -292,35 +336,26 @@ export function createCognitive({ db, cfg, audit, domains, gate }) {
         result.retired.push(existing.logical_key);
       }
       ins.run(id, c.logicalKey, layer, c.domainId, rv, gv.version, c.sourceSetHash,
-        c.outputHash, JSON.stringify([...c.sources].sort()), c.confidence, c.sensitivity,
+        c.outputHash, JSON.stringify(ids), c.confidence, c.sensitivity,
         JSON.stringify(c.payload), ts);
-      for (const src of [...c.sources].sort()) insEdge.run(id, src, ts);   // derived-from 边（R-164.1①）
+      for (const src of ids) insEdge.run(id, src, ts);   // derived-from 边（R-164.1①）
       result.activated.push(c.logicalKey);
       return id;
     }
 
     db.transaction(() => {
+      // 从头派生先完成计算，再在同一事务删除旧版、装入新版。失败保留完整旧代。
+      if (fromScratch) {
+        const dropDomain = db.prepare('DELETE FROM derived_objects WHERE domain_id = ?');
+        const existing = db.prepare('SELECT id FROM derived_objects WHERE domain_id = ?');
+        for (const domainId of domains) {
+          for (const { id } of existing.all(domainId)) { delEdges.run(id); delReverseEdges.run(id); }
+          dropDomain.run(domainId);
+        }
+      }
       // ── L2 场景阶段 ──
       const liveL2 = [];   // 本轮有效的 L2（kept + 新激活），L3 聚合的输入——代际一致（T24）由此保证
       for (const c of computed) {
-        const existing = getPredecessor.get(c.logicalKey);
-        if (existing
-          && existing.status === 'active'
-          && existing.output_hash === c.outputHash
-          && existing.source_set_hash === c.sourceSetHash
-          && existing.sensitivity === c.sensitivity   // 防御比较（P1-01）：敏感度显式核验
-          && existing.rule_version === rv
-          && existing.governance_version === gv.version) {
-          result.kept.push(c.logicalKey);          // 幂等：同输入不换版本（A1-1）
-          activatedKeys.add(c.logicalKey);
-          liveL2.push({
-            id: existing.id, logicalKey: existing.logical_key, domainId: c.domainId,
-            outputHash: existing.output_hash, sensitivity: existing.sensitivity,
-            subject: c.payload.subject, subjectKey: c.payload.subjectKey,
-            factCount: c.payload.factCount, confidence: c.confidence,
-          });
-          continue;
-        }
         const id = activate(c, 'L2');
         liveL2.push({
           id, logicalKey: c.logicalKey, domainId: c.domainId,
@@ -331,12 +366,13 @@ export function createCognitive({ db, cfg, audit, domains, gate }) {
       }
 
       // ── L3 Persona 阶段（同一事务内：L3 来源引用本轮 L2 的确切 id，无混合代际）──
-      if (l3Floor == null) {
+      if (!Object.hasOwn(SENSITIVITY_RANK, l3Floor)) {
         // AR-06 实施限制（r3 冻结）：L3-floor 经隐私评估定值前，不生产 L3 Persona——
         // fail-closed：没有隐私下限就不产画像，跳过不是缺省放行。
         result.l3Skipped = true;
       } else {
         result.l3Skipped = false;
+        const byId = new Map(liveL2.map((item) => [item.id, item]));
         for (const domainId of domains) {
           const domL2 = liveL2.filter((l) => l.domainId === domainId);   // I13：单域来源产单域画像
           const personas = buildPersonasPure({ scenarios: domL2, minScenarios: l3MinScenarios, floor: l3Floor, now: ts });
@@ -349,7 +385,7 @@ export function createCognitive({ db, cfg, audit, domains, gate }) {
               // sources 列与实际边（§4.6 第 5 条：递归闭包——L2 outputHash 内已含其 L1 权威来源，
               // 因此 L2 逻辑键 + L2 内容哈希 = 递归展开后的确定性摘要，重建等价不再依赖 ULID）
               sourceSetHash: sourceSetHash(p.sources.map((id) => {
-                const l2 = liveL2.find((x) => x.id === id);
+                const l2 = byId.get(id);
                 return { id: l2.logicalKey, contentHash: l2.outputHash };
               })),
               sensitivity: p.sensitivity,
@@ -365,11 +401,10 @@ export function createCognitive({ db, cfg, audit, domains, gate }) {
       // 显式物化 stale，不依赖有人来读才失效（"明确退役/失效处理"）。只扫本轮域范围，
       // 不碰未参与本次 rebuild 的其他域。stale ≠ retired：前者是"规则/输入变化待重算"，
       // 后者是"被新版本替代"（§7.3 状态机）。
-      const covered = new Set([...computed.map((c) => c.logicalKey), ...activatedKeys]);
       const ph = domains.map(() => '?').join(',');
       const orphans = db.prepare(
         `SELECT id, logical_key FROM derived_objects WHERE status = 'active' AND domain_id IN (${ph})`)
-        .all(...domains).filter((o) => !covered.has(o.logical_key));
+        .all(...domains).filter((o) => !activatedKeys.has(o.logical_key));
       for (const o of orphans) markStale.run(o.id);
     })();
 
@@ -389,36 +424,40 @@ export function createCognitive({ db, cfg, audit, domains, gate }) {
    * （来源闭包完整、无环由"层只降不升"的结构保证：L3→L2→L1），L2 失效则 L3 即刻失效
    * （跨层失效传播，T24 代际一致）。
    */
-  function effectiveStatus(row, { materialize = false } = {}) {
+  function effectiveStatus(row) {
     if (row.status !== 'active') return row.status;
     if (row.rule_version !== currentRuleVersion(cfg) || row.governance_version !== governanceVersion(cfg)) return 'stale';
     let sourceIds;
-    try { sourceIds = JSON.parse(row.sources); } catch { return 'stale'; }
-    if (!Array.isArray(sourceIds) || !sourceIds.length) return 'stale';
+    try {
+      sourceIds = JSON.parse(row.sources);
+      const payload = JSON.parse(row.payload);
+      if (!payload || payload.layer !== row.layer
+        || 'sha256:' + sha256Hex(canonicalJson(payload)) !== row.output_hash) return 'stale';
+    } catch { return 'stale'; }
+    if (!sourcesIntact(row.id, sourceIds)) return 'stale';
 
-    if (row.layer === 'L3') {
-      const pd = db.prepare(`SELECT * FROM derived_objects WHERE id = ?`);
-      const items = [];
-      for (const id of sourceIds) {
-        const d = pd.get(id);
-        if (!d || d.status === 'retired') return 'stale';
-        if (effectiveStatus(d) !== 'active') return 'stale';   // 递归闭包：来源有效我才有效
-        // 摘要用稳定逻辑身份（与重建期同源，P1-03 修复）；来源内容版本 = L2 outputHash
-        items.push({ id: d.logical_key, contentHash: d.output_hash });
-      }
-      if (sourceSetHash(items) !== row.source_set_hash) return 'stale';
-      return 'active';
-    }
-
-    const ph = db.prepare(`SELECT id, text, triples, sensitivity, superseded_by, cold FROM entries WHERE id = ?`);
     const items = [];
-    for (const id of sourceIds) {
-      const r = ph.get(id);
-      if (!r || r.cold || r.superseded_by != null) return 'stale';   // 来源死了/被取代/入冷 → 失效（R-164-1）
-      items.push({ id, contentHash: sourceContentHash(r) });
-    }
-    if (sourceSetHash(items) !== row.source_set_hash) return 'stale';
-    return 'active';
+    const levels = [];
+    if (row.layer === 'L3') {
+      const floor = cfg.cognitive?.l3?.floor;
+      if (!Object.hasOwn(SENSITIVITY_RANK, floor)) return 'stale';
+      levels.push(floor);
+      for (const id of sourceIds) {
+        const d = objectById.get(id);
+        if (d?.layer !== 'L2' || d.domain_id !== row.domain_id || effectiveStatus(d) !== 'active') return 'stale';
+        items.push({ id: d.logical_key, contentHash: d.output_hash });
+        levels.push(d.sensitivity);
+      }
+    } else if (row.layer === 'L2') {
+      for (const id of sourceIds) {
+        const r = sourceById.get(id);
+        if (!liveSource(r, row.domain_id)) return 'stale';
+        items.push({ id, contentHash: sourceContentHash(r) });
+        levels.push(r.sensitivity);
+      }
+    } else return 'stale';
+    return sourceSetHash(items) === row.source_set_hash && inheritSensitivity(levels) === row.sensitivity
+      ? 'active' : 'stale';
   }
 
   function materializeStale(ids) {
@@ -435,13 +474,14 @@ export function createCognitive({ db, cfg, audit, domains, gate }) {
     if (!domainId) throw new TypeError('cognitive.inspect: domainId required');
     const rows = db.prepare(`
       SELECT * FROM derived_objects
-      WHERE domain_id = ? AND layer = ? AND status IN ('active','stale')
-      ORDER BY logical_key LIMIT ?`).all(domainId, layer, limit);
+      WHERE domain_id = ? AND layer = ? AND status = 'active'
+      ORDER BY logical_key`).iterate(domainId, layer);
     const out = [];
     const staleIds = [];
     for (const row of rows) {
+      if (out.length >= limit) break;
       const eff = effectiveStatus(row);
-      if (eff !== 'active' && row.status === 'active') staleIds.push(row.id);   // 物化：真失效 ≠ 存储态
+      if (eff !== 'active') { staleIds.push(row.id); continue; }   // 物化：真失效 ≠ 存储态
       out.push({
         id: row.id, logicalKey: row.logical_key, layer: row.layer, domainId: row.domain_id,
         ruleVersion: row.rule_version, governanceVersion: row.governance_version,
@@ -452,7 +492,7 @@ export function createCognitive({ db, cfg, audit, domains, gate }) {
       });
     }
     if (staleIds.length && !db.readonly) materializeStale(staleIds);
-    return { objects: out.filter((o) => o.status === 'active'), staleCount: staleIds.length };
+    return { objects: out, staleCount: staleIds.length };
   }
 
   /**
@@ -460,22 +500,8 @@ export function createCognitive({ db, cfg, audit, domains, gate }) {
    * 从存活来源重建——AD-01"派生数据可丢弃"的直接兑现。
    * 边的清理必须在删对象之前（子查询还要借 derived_objects 定位本域的派生 id）。
    */
-  async function rebuildFromScratch({ domainIds } = {}) {
-    const ds = domainIds ?? null;
-    db.transaction(() => {
-      if (ds) {
-        for (const d of ds) {
-          db.prepare(`DELETE FROM entry_links WHERE type = '${DERIVED_EDGE_TYPE}' AND source = '${DERIVED_EDGE_SOURCE}'
-                      AND entry_id IN (SELECT id FROM derived_objects WHERE domain_id = ?)`).run(d);
-          db.prepare(`DELETE FROM derived_objects WHERE domain_id = ?`).run(d);
-        }
-      } else {
-        db.prepare(`DELETE FROM entry_links WHERE type = '${DERIVED_EDGE_TYPE}' AND source = '${DERIVED_EDGE_SOURCE}'`).run();
-        db.prepare(`DELETE FROM derived_objects`).run();
-      }
-    })();
-    return rebuild({ domainIds: ds ?? undefined });
-  }
+  const rebuild = (opts) => runRebuild(opts);
+  const rebuildFromScratch = (opts) => runRebuild(opts, true);
 
   function stats() {
     const row = db.prepare(`SELECT status, COUNT(*) AS c FROM derived_objects GROUP BY status`).all();
@@ -485,38 +511,19 @@ export function createCognitive({ db, cfg, audit, domains, gate }) {
 
   /* ───────────【R-164.4】主体级读取授权（§6.5.1）+ L0 证据链（T01）────────────────── */
 
-  /** 来源条目的可见性（走 access-gate 的 pairVisible——判定者与检索同源，不自建判定）。 */
-  function entryVisible(entryId, sessionId) {
-    const r = db.prepare(`SELECT sensitivity, provenance FROM entries WHERE id = ?`).get(entryId);
-    if (!r) return { visible: false, reason: 'gone' };
-    let prov;
-    try { prov = JSON.parse(r.provenance); } catch { prov = null; }
-    return {
-      visible: gate.pairVisible({ sensitivity: r.sensitivity, provenance: prov }, { sessionId, viewer: null }),
-      sensitivity: r.sensitivity,
-    };
-  }
-
-  /**
-   * 来源闭包可见性（递归）：派生对象的读取授权 = 当前请求主体 × 来源闭包授权的**交集**
-   * （§6.5.1 + Access(D) ⊆ ⋂Access(s)）。任一来源对请求者不可见 → 整个派生对象拒绝
-   * （fail-closed：派生不得获得任何来源均未授权的读取主体，T27/T28）。
-   */
-  function closureVisible(row, sessionId) {
-    let sourceIds;
-    try { sourceIds = JSON.parse(row.sources); } catch { return false; }
-    if (row.layer === 'L3') {
-      const pd = db.prepare(`SELECT * FROM derived_objects WHERE id = ?`);
-      for (const id of sourceIds) {
-        const d = pd.get(id);
-        if (!d || !closureVisible(d, sessionId)) return false;
-      }
-      return true;
-    }
-    for (const id of sourceIds) {
-      if (!entryVisible(id, sessionId).visible) return false;
-    }
-    return true;
+  // 调用前已通过 effectiveStatus。逐个核对原始条目的即时授权，读取范围取交集。
+  function closureVisible(row, request) {
+    const ids = JSON.parse(row.sources);
+    if (row.layer === 'L3') return ids.every((id) => {
+      const d = objectById.get(id);
+      return d?.layer === 'L2' && d.domain_id === row.domain_id && closureVisible(d, request);
+    });
+    return ids.every((id) => {
+      const r = sourceById.get(id);
+      if (!r || r.domain_id !== row.domain_id) return false;
+      const e = rowToEntry(r);
+      return gate.scopeAllowed(e, domains.get(row.domain_id)) && gate.pairVisible(e, request);
+    });
   }
 
   /**
@@ -525,20 +532,22 @@ export function createCognitive({ db, cfg, audit, domains, gate }) {
    * inspectFor 是**请求者视角**——G_v 匹配（对象级）之外再过主体级授权，
    * 两个关口缺一不可、不可互替（r7 冻结）。
    */
-  function inspectFor({ sessionId, layer = 'L2', limit = 50 } = {}) {
+  function inspectFor({ sessionId, viewer = null, layer = 'L2', limit = 50 } = {}) {
     if (!sessionId || typeof sessionId !== 'string') throw new TypeError('cognitive.inspectFor: sessionId required');
     if (!domains || !gate) throw new Error('cognitive: domains/gate not injected');
+    if (cfg.plugin?.blockedSessions?.includes(sessionId)) return { objects: [], denied: 0, reason: 'disabled' };
     const viewerDomain = domains.routeDomain(sessionId);
     if (!viewerDomain) return { objects: [], denied: 0, reason: 'no-domain' };
     const rows = db.prepare(`
       SELECT * FROM derived_objects
-      WHERE domain_id = ? AND layer = ? AND status IN ('active','stale')
-      ORDER BY logical_key LIMIT ?`).all(viewerDomain.id, layer, limit);
+      WHERE domain_id = ? AND layer = ? AND status = 'active'
+      ORDER BY logical_key`).iterate(viewerDomain.id, layer);
     const objects = [];
     let denied = 0;
     for (const row of rows) {
+      if (objects.length >= limit) break;
       if (effectiveStatus(row) !== 'active') continue;                       // 对象级关口
-      if (!closureVisible(row, sessionId)) { denied += 1; continue; }        // 主体级关口（T27/T28）
+      if (!closureVisible(row, { sessionId, viewer })) { denied += 1; continue; }        // 主体级关口（T27/T28）
       objects.push({
         id: row.id, logicalKey: row.logical_key, layer: row.layer,
         sensitivity: row.sensitivity, sources: JSON.parse(row.sources),
@@ -554,17 +563,14 @@ export function createCognitive({ db, cfg, audit, domains, gate }) {
    * 的"可追溯证据"（Provenance Completeness 的 L0 侧检查口）。
    */
   function evidenceChain(entryId) {
-    const e = db.prepare(`SELECT id, provenance FROM entries WHERE id = ?`).get(entryId);
+    const e = db.prepare(`SELECT id, domain_id, provenance FROM entries WHERE id = ?`).get(entryId);
     if (!e) return { entryId, found: false, chainClosed: false };
     let prov;
     try { prov = JSON.parse(e.provenance); } catch { prov = null; }
     const sessionId = prov?.session_id ?? null;
     const messageIds = Array.isArray(prov?.message_ids) ? prov.message_ids : [];
-    const resolved = messageIds.map((mid) => {
-      const row = db.prepare(`SELECT id, session_id, speaker, ts FROM transcript WHERE id = ?`).get(Number(mid));
-      return { messageId: mid, found: !!row, sessionMatched: !!row && row.session_id === sessionId };
-    });
-    const chainClosed = !!sessionId && resolved.length > 0 && resolved.every((r) => r.found && r.sessionMatched);
+    const resolved = messageIds.map((mid) => resolveMessage(mid, sessionId, e.domain_id));
+    const chainClosed = !!sessionId && resolved.length > 0 && resolved.every((r) => r.sessionMatched && r.domainMatched);
     return { entryId, found: true, sessionId, messageIds, resolved, chainClosed };
   }
 
