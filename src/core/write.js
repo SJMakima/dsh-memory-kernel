@@ -11,6 +11,7 @@ import { normalizeValue, subjectKey, attributeKey, literalJaccard, stripDateLike
 import { tokenizeBigram } from '../pure/tokenize.js';
 import { lazyPersistence } from '../pure/lifecycle.js';
 import { buildEntry, validateCandidate, upsertEntryRow, loadEntry, loadEntries } from './entry.js';
+import { isValidLink } from './links.js';
 import { extendVocab } from './vocab.js';
 import { readFileSafe, upsertBlock, hasBlock, countBlocks, writeFileAtomic } from '../storage/md.js';
 import { withFileLock } from '../storage/lock.js';
@@ -105,13 +106,12 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
   function syncExtractLinks(e) {
     const del = db.prepare(`DELETE FROM entry_links WHERE entry_id = ? AND source = 'extract'`);
     const ins = db.prepare(`INSERT INTO entry_links(entry_id, linked_id, type, source, created_at)
-                            VALUES (?, ?, ?, 'extract', ?)`);
+                            SELECT ?, ?, ?, 'extract', ? WHERE EXISTS (SELECT 1 FROM entries WHERE id = ?)`);
     dbTx(db, () => {
       del.run(e.id);
       for (const l of (e.evidence_links ?? [])) {
-        if (!l || typeof l.entry_id !== 'string' || l.entry_id === e.id) continue;
-        if (!['support', 'causal', 'coexist'].includes(l.type)) continue;
-        ins.run(e.id, l.entry_id, l.type, e.recorded_at ?? now());
+        if (!isValidLink(l) || l.entry_id === e.id) continue;
+        ins.run(e.id, l.entry_id, l.type, e.recorded_at ?? now(), l.entry_id);
       }
     });
   }
@@ -125,23 +125,37 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
    * @returns {boolean} 是否真的写了
    */
   async function appendEvidenceLinks(entryId, links) {
-    const e = loadEntry(db, entryId);
-    if (!e) return false;
-    const have = new Set((e.evidence_links ?? []).map((l) => `${l.entry_id}\u0000${l.type}`));
-    const add = (links ?? []).filter((l) => l && typeof l.entry_id === 'string'
-      && l.entry_id !== entryId && ['support', 'causal', 'coexist'].includes(l.type)
-      && !have.has(`${l.entry_id}\u0000${l.type}`));
-    if (!add.length) return false;
-    e.evidence_links = [...(e.evidence_links ?? []), ...add].slice(0, MAX_LINKS_PER_ENTRY);
-    dbTx(db, () => upsertEntryRow(db, e));
-    syncExtractLinks(e);
+    const initial = loadEntry(db, entryId);
+    if (!initial || !Array.isArray(links) || !links.length) return false;
     try {
-      const path = await files.locateEntryPath(e);
-      if (path) await writeMarkdownAtomic(e, path);   // 真相源同步（evidence 行随 entry 整体重写）
+      const file = await files.locateEntryPath(initial);
+      return await withFileLock(file, async () => {
+        // 排队期间可能已经修改、冷存或遗忘，不能用锁外的旧行重写。
+        const md = await readFileSafe(file);
+        const e = loadEntry(db, entryId);
+        if (!e || !hasBlock(md, entryId)) return false;
+        const evidence = [...(e.evidence_links ?? [])];
+        const target = db.prepare('SELECT 1 FROM entries WHERE id = ?');
+        for (const l of links) {
+          if (evidence.length >= MAX_LINKS_PER_ENTRY) break;
+          if (!isValidLink(l) || l.entry_id === entryId || !target.get(l.entry_id)) continue;
+          if (!evidence.some((v) => v.entry_id === l.entry_id && v.type === l.type)) evidence.push(l);
+        }
+        if (evidence.length === (e.evidence_links ?? []).length) return false;
+        e.evidence_links = evidence;
+        const next = upsertBlock(md, e);
+        await writeFileAtomic(file, next);
+        dbTx(db, () => {
+          db.prepare('UPDATE entries SET evidence_links = ? WHERE id = ?').run(JSON.stringify(evidence), entryId);
+          syncExtractLinks(e);
+        });
+        await files.refreshFileSha(file, next);
+        return true;
+      });
     } catch (err) {
-      await audit.write?.('evidence-links-md-failed', { entryId, error: String(err?.message ?? err).slice(0, 200) });
+      await audit.write?.('evidence-links-md-failed', { entryId, code: err.code ?? err.name });
+      return false;
     }
-    return true;
   }
 
   function bumpShardCount(domainId, d) {

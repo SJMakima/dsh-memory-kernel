@@ -642,8 +642,9 @@ export async function createKernel(options = {}) {
         if (!e) continue;
         const patched = { ...e, superseded_by: keepEntryId };
         // 真相源先落（与 handleUpdate 同序）[R-82]：Markdown 的 state 块里有 superseded_by
-        await write.writeMarkdownAtomic(patched, await files.locateEntryPath(e));
+        const file = await write.writeMarkdownAtomic(patched, await files.locateEntryPath(e));
         db.prepare('UPDATE entries SET superseded_by = ? WHERE id = ?').run(keepEntryId, id);
+        await files.refreshFileSha(file);
       }
       await audit.write('identity-aligned', { domainId, subjectKey, attribute, keepEntryId, superseded: losers });
       return { aligned: losers.length, keepEntryId, superseded: losers };

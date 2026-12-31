@@ -91,6 +91,16 @@ export function createFileStore({ db, cfg, audit }) {
    * 所以这里按 part 降序找 block：分片数是个位数量级，代价可接受。
    */
   async function locateEntryPath(entry) {
+    if (entry.cold) {
+      // 冷存的月份由归档时间决定，可能与记录时间相差数年。找不到时禁止另造热副本。
+      const dir = path.join(cfg.storage.root, 'cold', entry.domain_id);
+      for (const name of (await fs.readdir(dir)).sort().reverse()) {
+        if (!parsePartPath(name)) continue;
+        const p = path.join(dir, name).replace(/\\/g, '/');
+        if (hasBlock(await readFileSafe(p), entry.id)) return p;
+      }
+      throw new Error('冷存条目的 Markdown 块缺失 ' + entry.id);
+    }
     const date = localDate(entry.recorded_at, cfg.storage.timezone);
     const rows = db.prepare(`SELECT path FROM files WHERE domain_id = ? AND date = ?
                              ORDER BY part_no DESC`).all(entry.domain_id, date);

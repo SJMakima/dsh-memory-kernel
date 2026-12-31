@@ -19,7 +19,7 @@ import { loadEntries, upsertEntryRow, rowToEntry } from './entry.js';
 import { clearVocab } from './vocab.js';
 import { mineCooccurrenceLinks } from './links.js';
 import {
-  readFileSafe, writeFileAtomic, upsertBlock, removeBlock, parseMarkdownFile, listMarkdownFiles,
+  readFileSafe, writeFileAtomic, upsertBlock, removeBlock, hasBlock, parseMarkdownFile, listMarkdownFiles,
 } from '../storage/md.js';
 import { withFileLock } from '../storage/lock.js';
 import { dbTx } from '../storage/db.js';
@@ -287,17 +287,25 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
       };
 
       try {
-        await withFileLock(src, async () => {
+        // 统一按热、冷顺序拿锁。先写好目标文件，目标写入失败时不碰原文。
+        await withFileLock(src, () => withFileLock(cold, async () => {
           const md = await readFileSafe(src);
-          await writeFileAtomic(src, removeBlock(md, e.id));
-          await files.refreshFileSha(src);
-        });
-        // 冷文件是第二个被写的文件，必须单独刷 sha（否则下轮 6a 当成手改）
-        await withFileLock(cold, async () => {
-          const next = upsertBlock(await readFileSafe(cold), coldEntry);
+          if (!hasBlock(md, e.id)) throw new Error('冷存源条目已消失');
+          const previous = await readFileSafe(cold);
+          if (hasBlock(previous, e.id)) throw new Error('目标文件已含同 ID，需核实两个副本');
+          const next = upsertBlock(previous, coldEntry);
+          const remaining = removeBlock(md, e.id);
           await writeFileAtomic(cold, next);
+          try {
+            await writeFileAtomic(src, remaining);
+          } catch (err) {
+            // 只在热副本仍在时撤销目标写入。异常退出留下的双份由重建预检拦截。
+            if (hasBlock(await readFileSafe(src), e.id)) await writeFileAtomic(cold, previous);
+            throw err;
+          }
+          await files.refreshFileSha(src, remaining);
           await files.refreshFileSha(cold, next);
-        });
+        }));
         pendingMdWrites.add(path.relative(cfg.storage.root, src).replace(/\\/g, '/'));
         pendingMdWrites.add(path.relative(cfg.storage.root, cold).replace(/\\/g, '/'));
       } catch (err) {
@@ -310,13 +318,12 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
         db.prepare('UPDATE entries SET cold = 1, last_decay_at = ?, persistence_at_decay = ? WHERE id = ?')
           .run(snapshotTs, coldEntry.persistence_at_decay, e.id);
         db.prepare('DELETE FROM entries_fts WHERE entry_id = ?').run(e.id);
-        countFtsDelete(1);                 // 冷存移动也是一次 FTS 删改（9a 的窗口内）
         db.prepare('DELETE FROM entry_triples WHERE entry_id = ?').run(e.id);   // 一跳扩展不涉及冷存
+        db.prepare('DELETE FROM entries_fts_cold WHERE entry_id = ?').run(e.id);
+        db.prepare('INSERT INTO entries_fts_cold(tokens, entry_id, domain_id) VALUES (?, ?, ?)')
+          .run(tokens, e.id, e.domain_id);
       });
-      // 冷表：删 + 加（移动不是 UPDATE）
-      db.prepare('DELETE FROM entries_fts_cold WHERE entry_id = ?').run(e.id);
-      db.prepare('INSERT INTO entries_fts_cold(tokens, entry_id, domain_id) VALUES (?, ?, ?)')
-        .run(tokens, e.id, e.domain_id);
+      countFtsDelete(1);                   // 冷存移动也是一次 FTS 删改（9a 的窗口内）
 
       vec.remove(e.id, e.domain_id);
       write.decShardCount(e.domain_id);      // 唯一允许 -1 的调用点
