@@ -18,8 +18,11 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.18.5",
-    "better-sqlite3": "^13.0.3",
+    "better-sqlite3": "13.2.0",
     "sqlite-vec": "^0.1.9"
+  },
+  "allowScripts": {
+    "better-sqlite3@13.2.0": false
   },
   "exports": {
     ".": "./lib/index.js",

@@ -18,13 +18,19 @@
 ## 本地验证
 
 ```bash
-npm ci
+npm ci --ignore-scripts
 npm test                       # 全量测试和门面检查
 npm run eval:privacy           # 隐私红线 12 项（退出码即门禁）
 node --test --test-concurrency=1   # 与发布门禁同款串行模式（wall-clock 断言在并发下会抖）
 ```
 
 提交前请确认上述命令在你改动后仍然全绿。
+
+### 原生依赖
+
+仓库使用锁定版本随包分发的二进制文件。在 Windows x64 上，npm 11.19.1 会为含 `binding.gyp` 的依赖隐式运行 `node-gyp rebuild`，可能在读到预编译文件前就因缺少 Visual Studio 退出。支持 [安装脚本策略](https://docs.npmjs.com/cli/v11/commands/npm-ci/#strict-allow-scripts) 的 npm 还会读取本项目 `package.json` 里的 `allowScripts`，仅对列出的两个具体版本禁用安装脚本。升级依赖时请重新检查版本和平台覆盖范围。
+
+没有匹配的 SQLite 预编译文件时，请在独立工作副本中准备 Node 头文件、Python 和 C++ 工具链。核对依赖来源后在该副本中移除 `allowScripts` 中对应的条目，执行 `npm rebuild better-sqlite3`。需要自行构建可选加速库时同理。保留用户级 npm 配置。
 
 ### 发布前校验
 
@@ -43,7 +49,7 @@ npm run verify:release
 在独立工作副本中执行。此组验证 SQLite、全文检索和无向量维护路径。全量测试中的向量专项仍要求完整安装。
 
 ```bash
-npm ci --omit=optional
+npm ci --omit=optional --ignore-scripts
 node --test --test-concurrency=1 test/maintenance*.test.js
 npm run eval:privacy
 ```

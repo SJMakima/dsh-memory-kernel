@@ -25,11 +25,15 @@
     "verify:release": "node scripts/verify-release.mjs"
   },
   "dependencies": {
-    "better-sqlite3": "^13.0.3"
+    "better-sqlite3": "^13.2.0"
   },
   "optionalDependencies": {
     "sqlite-vec": "^0.1.9",
     "usearch": "^2.26.5"
+  },
+  "allowScripts": {
+    "better-sqlite3@13.2.0": false,
+    "usearch@2.26.5": false
   },
   "license": "MIT"
 }

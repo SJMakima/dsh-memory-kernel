@@ -19,10 +19,12 @@
 ```bash
 git clone https://github.com/SJMakima/dsh-memory-kernel.git
 cd dsh-memory-kernel
-npm ci
+npm ci --ignore-scripts
 npm test
 npm run eval:privacy
 ```
+
+以上命令适用于有对应预编译文件的平台。锁文件中的 `better-sqlite3` 和 `usearch` 已包含 Windows x64、Linux x64 等平台的二进制文件。`--ignore-scripts` 只作用于本次安装，避免 npm 额外调用 `node-gyp` 查找本机编译器。支持 `allowScripts` 的 npm 也能用 `npm ci` 直接安装这两个锁定版本。其他平台需要自行编译时见 [安装说明](CONTRIBUTING.md#原生依赖)。
 
 只有 SQLite 驱动是必需的。向量库和加速库可以按环境选装。
 
@@ -104,7 +106,7 @@ try {
 不做的事：**ANN**。rescore 索引上游无发布版，HNSW 在 300 维下召回只有 88%（分布一变就掉到 11%）——精确 SIMD 扫描召回 100% 且更快，没有它的位置。真要百万级再旁路接 HNSW，别自己改 sqlite-vec。
 
 ```bash
-npm ci                         # 根据锁文件安装
+npm ci --ignore-scripts        # 使用锁文件和平台预编译包
 npm test                       # 内核回归、集成测试和门面检查
 npm run eval                   # P2+P3 校准报告 → eval/report.md（支持 --dataset 真实标注集 / --root 真实库）
 npm run demo                   # 跑一遍抽取→写入→检索→组装→dream→重建，产物在 ./.demo
@@ -143,7 +145,7 @@ npm run sync:dsh:check    # 只看差异不写
 不想接宿主时，用 CLI 直接当"本地记忆库"用：
 
 ```bash
-npm ci
+npm ci --ignore-scripts
 
 # 写一条记忆（--triple 可给多个；不写三元组也能存，只是走不了四分类的查表判重）
 node bin/dsh-memory.js remember "用户喜欢喝咖啡，每天两杯" \
