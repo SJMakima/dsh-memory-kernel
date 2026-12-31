@@ -27,14 +27,15 @@ export function serializeForSign(e) {
 export function createSecurity({ cfg, audit }) {
   const keys = new Map();
 
-  function getKey(domainId) {
+  function getKey(domainId, { create = true } = {}) {
     if (keys.has(domainId)) return keys.get(domainId);
-    fs.mkdirSync(cfg.security.keyDir, { recursive: true, mode: 0o700 });
     const p = path.join(cfg.security.keyDir, `${domainId}.key`);
     let key;
     if (fs.existsSync(p)) {
       key = Buffer.from(fs.readFileSync(p, 'utf8').trim(), 'hex');
     } else {
+      if (!create) return null;
+      fs.mkdirSync(cfg.security.keyDir, { recursive: true, mode: 0o700 });
       key = randomBytes(32);
       fs.writeFileSync(p, key.toString('hex'), { mode: 0o600 });
     }
@@ -55,7 +56,10 @@ export function createSecurity({ cfg, audit }) {
   function verifyEntrySignature(e, getDomain) {
     const domain = getDomain(e.domain_id);
     if (!e.signature) return !domain?.requireSignature;
-    const expect = hmacSha256(serializeForSign(e), getKey(e.signature_key_id ?? e.domain_id));
+    // 验证已有记录只读，不在缺失时创建无法匹配旧记录的新密钥。
+    const key = getKey(e.signature_key_id ?? e.domain_id, { create: false });
+    if (!key) return false;
+    const expect = hmacSha256(serializeForSign(e), key);
     return timingSafeEqualHex(expect, e.signature);
   }
 

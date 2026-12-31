@@ -17,6 +17,7 @@ import { lazyPersistence } from './pure/lifecycle.js';
 import { createHostAdapter } from './adapters/host-adapter.js';
 
 export { createKernel } from './kernel.js';
+export { inspectStorage } from './core/doctor.js';
 export * from './pure/index.js';
 export { defineDomain, createLocalArchiveReader } from './adapters/local-archive.js';
 export { defineBiliDomain, defineDouyinDomain, defineVideoDomain, createVideoArchiveReader } from './adapters/video-archive.js';
@@ -90,10 +91,11 @@ export function createTools(kernel, { trustSessionArgs = false } = {}) {
         required: ['query'],
       },
       async handler(args = {}, ctx = {}) {
+        const sessionId = trustedSession(ctx, args);
         const r = await kernel.memory.search({
           query: args.query,
-          sessionId: trustedSession(ctx, args),
-          domain: args.domain,
+          sessionId,
+          viewer: ctx.viewer ?? ctx.userId ?? null,
           topK: args.top_k,
           minPersistence: args.min_persistence,
           includeCold: args.include_cold === true,
@@ -312,7 +314,9 @@ export function createTools(kernel, { trustSessionArgs = false } = {}) {
         required: ['entry_id', 'confirm'],
       },
       async handler(args = {}, ctx = {}) {
-        const r = await kernel.lifecycle.forget(String(args.entry_id ?? ''), {
+        const r = await kernel.lifecycle.forgetFor(String(args.entry_id ?? ''), {
+          sessionId: trustedSession(ctx, args),
+          viewer: ctx.viewer ?? ctx.userId ?? null,
           confirmId: String(args.confirm ?? ''),
           reason: args.reason ? String(args.reason).slice(0, 200) : undefined,
         });
@@ -351,34 +355,43 @@ export function createPlugin(options = {}) {
 
     async setup(ctx = {}) {
       // 【R-158.7】通用适配器同样吃宿主 LLM：与 dsh 生产适配器同语义（hostLlm 优先，ctx.llm 兜底）。
-      kernel = await createKernel({ ...options, domains: options.domains ?? ctx.domains ?? [], hostLlm: options.hostLlm ?? ctx.llm });
-      const boot = await kernel.init();
+      const instance = await createKernel({ ...options, domains: options.domains ?? ctx.domains ?? [], hostLlm: options.hostLlm ?? ctx.llm });
+      try {
+        const boot = await instance.init();
 
-      // 【R-158.1】宿主形态差异统一走 adapter：src/index.js 不再出现 .length 猜测
-      const host = createHostAdapter(ctx, { toolStyle: options.hostToolStyle });
-      host.provide('memory', kernel);
+        // 【R-158.1】宿主形态差异统一走 adapter：src/index.js 不再出现 .length 猜测
+        const host = createHostAdapter(ctx, { toolStyle: options.hostToolStyle });
 
-      const tools = createTools(kernel, { trustSessionArgs: options.trustSessionArgs === true });
-      // 总开关闸门：**在注册处统一包**，不在每个 handler 里手写——以后加工具漏挂的可能性归零。
-      // 只闸行为不注销注册：宿主没有运行时 unregister 单工具的路径，禁用时 handler 返回 disabled。
-      const withGate = (handler) => async (args, ctx) => {
-        if (!kernel.cfg.plugin.enabled) {
-          return { status: 'disabled', note: '插件总开关已关闭（plugin.enabled=false）' };
+        const tools = createTools(instance, { trustSessionArgs: options.trustSessionArgs === true });
+        // 总开关闸门：**在注册处统一包**，不在每个 handler 里手写——以后加工具漏挂的可能性归零。
+        // 只闸行为不注销注册：宿主没有运行时 unregister 单工具的路径，禁用时 handler 返回 disabled。
+        const withGate = (handler) => async (args, ctx) => {
+          if (kernel !== instance || !instance.cfg.plugin.enabled || instance.cfg.plugin.blockedSessions?.includes(ctx?.sessionId)) {
+            return { status: 'disabled', note: '记忆功能已关闭（插件或当前会话）' };
+          }
+          return handler(args, ctx);
+        };
+        for (const [name, def] of Object.entries(tools)) {
+          const descriptor = { name, description: def.description, parameters: def.parameters };
+          host.registerTool(descriptor, withGate(def.handler));
         }
-        return handler(args, ctx);
-      };
-      for (const [name, def] of Object.entries(tools)) {
-        const descriptor = { name, description: def.description, parameters: def.parameters };
-        host.registerTool(descriptor, withGate(def.handler));
-      }
 
-      for (const hookName of HOOKS) {
-        if (hookName === 'agent/pre-step') host.hook(hookName, (input) => kernel.memory.preStep(input));
-        else if (hookName === 'agent/post-step') host.hook(hookName, (input) => kernel.memory.postStep(input));
-        else if (hookName === 'kernel/idle') host.hook(hookName, () => kernel.lifecycle.maybeDream());
-      }
+        for (const hookName of HOOKS) {
+          if (hookName === 'agent/pre-step') host.hook(hookName, (input) => instance.memory.preStep(input));
+          else if (hookName === 'agent/post-step') host.hook(hookName, (input) => instance.memory.postStep(input));
+          else if (hookName === 'kernel/idle') host.hook(hookName, () => instance.lifecycle.maybeDream());
+        }
 
-      return { ...boot, tools: Object.keys(tools), kernel, toolStyle: host.toolStyle };
+        // 注册完成后再发布实例。失败时宿主已拿到的部分工具也不能操作未就绪的内核。
+        host.provide('memory', instance);
+        kernel = instance;
+        return { ...boot, tools: Object.keys(tools), kernel, toolStyle: host.toolStyle };
+      } catch (err) {
+        try { await instance.close(); } catch (cleanup) {
+          throw new AggregateError([err, cleanup], '插件初始化失败，资源释放也遇到错误', { cause: err });
+        }
+        throw err;
+      }
     },
   };
 }

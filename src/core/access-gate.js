@@ -20,12 +20,13 @@ export function createAccessGate({ cfg }) {
   function pairVisible(e, req) {
     const vis = e.sensitivity ?? 'normal';
     if (vis === 'normal') return true;
+    if (!['private', 'shared', 'sensitive', 'restricted'].includes(vis)) return false;
 
     // 【R-111/R-112】speaker 闸：配了 owner 白名单时缺 viewer 也拒绝（fail-closed）。
     const owners = cfg.privacy?.ownerIds ?? [];
     const viewer = req.viewer ?? null;
     if (owners.length && (!viewer || !owners.includes(viewer))) {
-      if (vis === 'private') return false;
+      if (vis !== 'shared') return false;
       if (vis === 'shared' && cfg.privacy?.nonOwnerSeesShared !== true) return false;
     }
 
@@ -33,7 +34,7 @@ export function createAccessGate({ cfg }) {
     // 【v4.29】private/shared 缺少来源会话 → 默认拒绝；normal 档不受影响（老数据照常用）。
     if (!origin) return false;
     if (origin === req.sessionId) return true;    // 同对话对：可见
-    if (vis === 'private') return false;
+    if (vis !== 'shared') return false;
     return cfg.privacy?.crossSessionSensitivity === true;
   }
 
@@ -41,12 +42,14 @@ export function createAccessGate({ cfg }) {
    * 铁律②：context 的准入链。任何一步不过 → null（调用方必须原样返回 null，不得降级）。
    * deps 显式注入（domains / security / loadEntry），gate 不私持内核引用——模块化不引事件总线。
    */
-  function admitContext({ entryId, request, domains, security, loadEntry }) {
+  function admitEntry({ entryId, request, domains, security, loadEntry }, forForget = false) {
     if (typeof request?.sessionId !== 'string' || !request.sessionId) return null;
     const e = loadEntry(entryId);
     if (!e) return null;
     const viewerDomain = domains.routeDomain(request.sessionId);
-    if (!viewerDomain) return null;
+    if (!viewerDomain || !domains.get(e.domain_id) || cfg.plugin?.blockedSessions?.includes(request.sessionId)) return null;
+    if (e.domain_id !== viewerDomain.id && cfg.retrieve?.allDomains?.enabled === false) return null;
+    if (!scopeAllowed(e, viewerDomain)) return null;
     const accessRequest = {
       sessionId: request.sessionId,
       viewer: request.viewer ?? null,
@@ -57,11 +60,18 @@ export function createAccessGate({ cfg }) {
     };
     if (!pairVisible(e, accessRequest)) return null;
     // 与检索 admit 同语义的硬排除：被取代的旧账、冷存条目不单独取回
-    if (e.superseded_by != null) return null;
-    if (e.cold) return null;
+    if (!forForget && (e.superseded_by != null || e.cold || e.archived_topic)) return null;
     if (!security.verifyEntrySignature(e, (id) => domains.get(id))) return null;
     return { entry: e, domain: viewerDomain, accessRequest };
   }
 
-  return { pairVisible, admitContext };
+  function scopeAllowed(e, viewerDomain) {
+    if ((e.identity_scope ?? 'domain') === 'domain') return true;
+    if (e.identity_scope !== 'shared_core' || !e.shareable || e.sensitivity !== 'normal') return false;
+    return e.domain_id === viewerDomain.id || (cfg.domainAllowlist?.[viewerDomain.id] ?? []).includes(e.domain_id);
+  }
+
+  // 删除可以针对冷存或被取代的旧版本。是否允许只由调用入口决定，外部参数不能切换。
+  return { pairVisible, scopeAllowed, admitContext: (deps) => admitEntry(deps),
+    canForget: (deps) => Boolean(admitEntry(deps, true)) };
 }

@@ -7,11 +7,12 @@
  *   ③ `entry_triples` 的归一化只发生在 `writeTripleRows` [R-83]
  */
 import { localDate } from '../pure/paths.js';
-import { normalizeValue, subjectKey, attributeKey, literalJaccard, stripDateLike, commonSubstringLength } from '../pure/normalize.js';
+import { normalizeValue, subjectKey, literalJaccard, stripDateLike, commonSubstringLength } from '../pure/normalize.js';
 import { tokenizeBigram } from '../pure/tokenize.js';
 import { lazyPersistence } from '../pure/lifecycle.js';
 import { buildEntry, validateCandidate, upsertEntryRow, loadEntry, loadEntries } from './entry.js';
-import { extendVocab } from './vocab.js';
+import { isValidLink } from './links.js';
+import { extendVocab, lexiconFor } from './vocab.js';
 import { readFileSafe, upsertBlock, hasBlock, countBlocks, writeFileAtomic } from '../storage/md.js';
 import { withFileLock } from '../storage/lock.js';
 import { dbTx } from '../storage/db.js';
@@ -20,6 +21,7 @@ import { createHash } from 'node:crypto';
 import { canonicalJson } from './governance.js';   // R-164.4：候选内容规范化哈希（确认审计四元组）
 
 export function createWritePipe({ db, cfg, vec, files, audit, security, domains }) {
+  const { attributeKey } = lexiconFor(cfg);
   const now = () => Date.now();
 
   /* ─────────────────────── 配额 ─────────────────────── */
@@ -105,13 +107,12 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
   function syncExtractLinks(e) {
     const del = db.prepare(`DELETE FROM entry_links WHERE entry_id = ? AND source = 'extract'`);
     const ins = db.prepare(`INSERT INTO entry_links(entry_id, linked_id, type, source, created_at)
-                            VALUES (?, ?, ?, 'extract', ?)`);
+                            SELECT ?, ?, ?, 'extract', ? WHERE EXISTS (SELECT 1 FROM entries WHERE id = ?)`);
     dbTx(db, () => {
       del.run(e.id);
       for (const l of (e.evidence_links ?? [])) {
-        if (!l || typeof l.entry_id !== 'string' || l.entry_id === e.id) continue;
-        if (!['support', 'causal', 'coexist'].includes(l.type)) continue;
-        ins.run(e.id, l.entry_id, l.type, e.recorded_at ?? now());
+        if (!isValidLink(l) || l.entry_id === e.id) continue;
+        ins.run(e.id, l.entry_id, l.type, e.recorded_at ?? now(), l.entry_id);
       }
     });
   }
@@ -125,23 +126,37 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
    * @returns {boolean} 是否真的写了
    */
   async function appendEvidenceLinks(entryId, links) {
-    const e = loadEntry(db, entryId);
-    if (!e) return false;
-    const have = new Set((e.evidence_links ?? []).map((l) => `${l.entry_id}\u0000${l.type}`));
-    const add = (links ?? []).filter((l) => l && typeof l.entry_id === 'string'
-      && l.entry_id !== entryId && ['support', 'causal', 'coexist'].includes(l.type)
-      && !have.has(`${l.entry_id}\u0000${l.type}`));
-    if (!add.length) return false;
-    e.evidence_links = [...(e.evidence_links ?? []), ...add].slice(0, MAX_LINKS_PER_ENTRY);
-    dbTx(db, () => upsertEntryRow(db, e));
-    syncExtractLinks(e);
+    const initial = loadEntry(db, entryId);
+    if (!initial || !Array.isArray(links) || !links.length) return false;
     try {
-      const path = await files.locateEntryPath(e);
-      if (path) await writeMarkdownAtomic(e, path);   // 真相源同步（evidence 行随 entry 整体重写）
+      const file = await files.locateEntryPath(initial);
+      return await withFileLock(file, async () => {
+        // 排队期间可能已经修改、冷存或遗忘，不能用锁外的旧行重写。
+        const md = await readFileSafe(file);
+        const e = loadEntry(db, entryId);
+        if (!e || !hasBlock(md, entryId)) return false;
+        const evidence = [...(e.evidence_links ?? [])];
+        const target = db.prepare('SELECT 1 FROM entries WHERE id = ?');
+        for (const l of links) {
+          if (evidence.length >= MAX_LINKS_PER_ENTRY) break;
+          if (!isValidLink(l) || l.entry_id === entryId || !target.get(l.entry_id)) continue;
+          if (!evidence.some((v) => v.entry_id === l.entry_id && v.type === l.type)) evidence.push(l);
+        }
+        if (evidence.length === (e.evidence_links ?? []).length) return false;
+        e.evidence_links = evidence;
+        const next = upsertBlock(md, e);
+        await writeFileAtomic(file, next);
+        dbTx(db, () => {
+          db.prepare('UPDATE entries SET evidence_links = ? WHERE id = ?').run(JSON.stringify(evidence), entryId);
+          syncExtractLinks(e);
+        });
+        await files.refreshFileSha(file, next);
+        return true;
+      });
     } catch (err) {
-      await audit.write?.('evidence-links-md-failed', { entryId, error: String(err?.message ?? err).slice(0, 200) });
+      await audit.write?.('evidence-links-md-failed', { entryId, code: err.code ?? err.name });
+      return false;
     }
-    return true;
   }
 
   function bumpShardCount(domainId, d) {
@@ -173,11 +188,11 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
         const d = vec.upsert(entry, task.embedding);
         bumpShardCount(entry.domain_id, d);
         // §18：这次没拿到向量（模型未就绪 / RPC 超时）→ 标 pending，留给补嵌扫回来。
-        // 向量路整个关掉（没 embedder）时不标，否则 pending 永远清不掉，日志里全是幽灵条目。
-        const pending = vec.enabled && !entry.cold && !task.embedding;
+        // 有模型但缺可选扩展时保留补嵌任务。显式禁用模型时不积压新任务。
+        const pending = vec.hasEmbedder && !entry.cold && !task.embedding;
         db.prepare('UPDATE entries SET embedding_pending = ? WHERE id = ?')
           .run(pending ? 1 : 0, entry.id);
-        extendVocab(entry.domain_id, entry.triples);
+        extendVocab(db, entry.domain_id, entry.triples, attributeKey);
         touched.add(task.mdPath);                       // 事务内不做任何文件 IO
       }
     });
@@ -234,6 +249,11 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
     }
 
     const entry = buildEntry(c, domain, cfg, now());
+    // 人工确认来源和加成与正文一次落盘，避免二次重写失败或文件 SHA 失配。
+    if (opts.confirm) {
+      entry.provenance = { ...entry.provenance, confirm: opts.confirm };
+      entry.importance = Math.min(1, entry.importance + (cfg.write.confirmGate?.confirmBoost ?? 0.2));
+    }
     const date = localDate(entry.recorded_at, cfg.storage.timezone);
 
     if (!tryConsumeQuota(domain.id, date)) {
@@ -355,7 +375,8 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
   async function reconcilePending(c, domain, embedding) {
     let rows;
     try {
-      rows = db.prepare('SELECT id, payload FROM pending_candidates WHERE domain_id = ? ORDER BY rowid DESC LIMIT 50').all(domain.id);
+      rows = db.prepare(`SELECT id, payload FROM pending_candidates WHERE domain_id = ?
+        AND reason != 'confirm' ORDER BY rowid DESC LIMIT 50`).all(domain.id);
     } catch { return; }   // 表不存在（极早期 schema）= 无对账对象
     if (!rows.length) return;
     const cClean = stripDateLike(c.text);
@@ -513,15 +534,22 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
      *     变成无来源事实（"用户确认"本身作为独立来源类型记进 provenance.confirm）；
    *   - 审计事件含四元组：候选内容规范化哈希 + subject + method + 时间。
    */
+  const approving = new Set();
   async function confirmApprove(id, opts = {}) {
     const subject = typeof opts?.subject === 'string' ? opts.subject.trim() : '';
     const method = typeof opts?.method === 'string' ? opts.method.trim() : '';
     if (!subject || !method) return { ok: false, error: 'confirm-meta-required' };   // A2-1
     const row = db.prepare(`SELECT * FROM pending_candidates WHERE id = ? AND reason = 'confirm'`).get(id);
     if (!row) return { ok: false, error: 'not-found' };
+    if (approving.has(row.id)) return { ok: false, error: 'in-progress' };
+    if (row.expire_at <= now()) {
+      db.prepare('DELETE FROM pending_candidates WHERE id = ?').run(row.id);
+      await audit.write('confirm-expired', { id: row.id, domainId: row.domain_id });
+      return { ok: false, error: 'expired' };
+    }
     let payload;
     try { payload = JSON.parse(row.payload); } catch { db.prepare('DELETE FROM pending_candidates WHERE id = ?').run(id); return { ok: false, error: 'bad-payload' }; }
-    if (!payload?.provenance || typeof payload.provenance !== 'object') {
+    if (typeof payload?.provenance?.session_id !== 'string' || !payload?.sourceRef?.adapter_id || !payload.sourceRef.locator) {
       db.prepare('DELETE FROM pending_candidates WHERE id = ?').run(id);
       await audit.write?.('confirm-rejected-no-provenance', { id, subject, method });
       return { ok: false, error: 'no-provenance' };   // A2-4：无可追溯依据的候选不得凭确认入 L1
@@ -530,39 +558,29 @@ export function createWritePipe({ db, cfg, vec, files, audit, security, domains 
     if (!domain) { db.prepare('DELETE FROM pending_candidates WHERE id = ?').run(id); return { ok: false, error: 'domain-gone' }; }
 
     const candidateHash = `sha256:${createHash('sha256').update(canonicalJson(payload), 'utf8').digest('hex')}`;
-    const confirmedAt = now();
-    const result = await persistNewEntry(payload, domain);
-    db.prepare('DELETE FROM pending_candidates WHERE id = ?').run(id);
-    const entryId = result?.entry?.id;
-    if (entryId) {
-      recordActivations([entryId], 'reinforce', now());
-      // 【R-144】confirm 加成：importance +0.2（cap 1.0）——确认过的记忆更耐冷存、排序略前。
-      // md 真相源同步重写（importance 在 state 块里，R-88 纪律）。
-      // 【R-164.4】同一次重写把确认元数据写进 provenance.confirm——"用户确认"是独立来源
-      // 类型（A2-3），确认记录四元组落真相源，不伪装成原始对话证据（§4.3.1）。
-      try {
-        const e = loadEntry(db, entryId);
-        if (e) {
-          e.importance = Math.min(1.0, (e.importance ?? 0.5) + (cfg.write.confirmGate?.confirmBoost ?? 0.2));
-          e.provenance = { ...(e.provenance ?? {}), confirm: { subject, method, at: confirmedAt, candidateHash } };
-          dbTx(db, () => upsertEntryRow(db, e));
-          syncExtractLinks(e);
-          const p = await files.locateEntryPath(e);
-          if (p) await writeMarkdownAtomic(e, p);
-        }
-      } catch (err) {
-        await audit.write?.('confirm-boost-failed', { entryId, error: String(err?.message ?? err).slice(0, 150) });
+    const confirm = { subject, method, at: now(), candidateHash };
+    // 单写者内，同一行在异步落盘期间不能再次确认或拒绝。失败释放占用、保留原确认行。
+    approving.add(row.id);
+    try {
+      const result = await persistNewEntry(payload, domain, { confirm, reenqueue: false });
+      if (result.status !== 'written') {
+        return { ok: false, error: result.status === 'pending' ? 'quota-full' : result.status };
       }
+      const entryId = result.entry.id;
+      db.prepare("DELETE FROM pending_candidates WHERE id = ? AND reason = 'confirm'").run(row.id);
+      recordActivations([entryId], 'reinforce', now());
+      await audit.write('confirm-approved', { id: row.id, domainId: row.domain_id, entryId, ...confirm });
+      return { ok: true, result };
+    } finally {
+      approving.delete(row.id);
     }
-    // A2-2：审计四元组（候选内容 hash + 主体 + 方式 + 时间）
-    await audit.write?.('confirm-approved', { id, domainId: row.domain_id, entryId: entryId ?? null, subject, method, candidateHash, at: confirmedAt });
-    return { ok: true, result };
   }
 
   /** 拒绝 → 删 + audit。拒绝本身也是记忆治理的一部分（用户说了"这个不用记"）。 */
   async function confirmReject(id, note = '') {
-    const row = db.prepare(`SELECT payload FROM pending_candidates WHERE id = ? AND reason = 'confirm'`).get(id);
+    const row = db.prepare(`SELECT id, payload FROM pending_candidates WHERE id = ? AND reason = 'confirm'`).get(id);
     if (!row) return { ok: false, error: 'not-found' };
+    if (approving.has(row.id)) return { ok: false, error: 'in-progress' };
     db.prepare('DELETE FROM pending_candidates WHERE id = ?').run(id);
     let text = '';
     try { text = JSON.parse(row.payload)?.text?.slice(0, 80) ?? ''; } catch { /* 坏 payload */ }

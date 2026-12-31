@@ -91,6 +91,16 @@ export function createFileStore({ db, cfg, audit }) {
    * 所以这里按 part 降序找 block：分片数是个位数量级，代价可接受。
    */
   async function locateEntryPath(entry) {
+    if (entry.cold) {
+      // 冷存的月份由归档时间决定，可能与记录时间相差数年。找不到时禁止另造热副本。
+      const dir = path.join(cfg.storage.root, 'cold', entry.domain_id);
+      for (const name of (await fs.readdir(dir)).sort().reverse()) {
+        if (!parsePartPath(name)) continue;
+        const p = path.join(dir, name).replace(/\\/g, '/');
+        if (hasBlock(await readFileSafe(p), entry.id)) return p;
+      }
+      throw new Error('冷存条目的 Markdown 块缺失 ' + entry.id);
+    }
     const date = localDate(entry.recorded_at, cfg.storage.timezone);
     const rows = db.prepare(`SELECT path FROM files WHERE domain_id = ? AND date = ?
                              ORDER BY part_no DESC`).all(entry.domain_id, date);
@@ -99,8 +109,16 @@ export function createFileStore({ db, cfg, audit }) {
       if (hasBlock(md, entry.id)) return r.path;
     }
     // files 表落后于磁盘（比如刚重建一半）→ 最后再扫一次已知分片名
-    for (let part = await maxExistingPart(entry.domain_id, date); part >= 0; part--) {
-      const p = partPath(cfg.storage.root, entry.domain_id, date, part);
+    // 只查真实存在的分片，避免稀疏编号导致从 max 到 0 的无效 IO。
+    const dir = path.join(cfg.storage.root, 'domains', entry.domain_id);
+    let names;
+    try { names = await fs.readdir(dir); } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      names = [];
+    }
+    for (const name of names) {
+      if (parsePartPath(name)?.date !== date) continue;
+      const p = path.join(dir, name).replace(/\\/g, '/');
       const md = await readFileSafe(p);
       if (hasBlock(md, entry.id)) return p;
     }

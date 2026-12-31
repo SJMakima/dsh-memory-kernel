@@ -1,36 +1,45 @@
 # dsh-memory-kernel
-(测试版本慎用)
-本地记忆内核：**Markdown 真相源 + SQLite 派生层**。把对话里值得留的内容（事实 / 边界 / 技能 / 模式）抽取成结构化条目落盘——Markdown 是人能直接读改的真相源，SQLite 做派生索引；检索时四路召回 + 加权 RRF 组装出带出身的上下文；dream 负责巩固、衰减与冷存。
+
+[![CI](https://github.com/SJMakima/dsh-memory-kernel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SJMakima/dsh-memory-kernel/actions/workflows/ci.yml)
+
+本地记忆内核。用 Markdown 保存事实、边界、技能和模式，用 SQLite 建立检索索引。检索结果保留来源，`dream` 负责巩固、衰减和冷存。
+
+> **2027-01-01 源码更新**　修复重建时可能丢失权限、DSH 工具共用会话身份和多个进程争抢写锁的问题。新增只读检查命令 `doctor`。[查看更新记录](CHANGELOG.md) · [检查与恢复](docs/recovery.md)
+>
+> **测试版升级提醒**　先停止写入并备份整个记忆库。旧条目的可见范围可能只保存在 `index.db` 中，请保留原索引、密钥和 `.tombstones`。
 
 **特性**
 
-- 四路召回（FTS 精确 / FTS 模糊 / 向量 KNN / 域扫描）+ 加权 RRF 融合
-- Markdown 真相源：条目就是普通 `.md` 文件，`rebuild` 可从 Markdown 全量重建索引
+- 按全文、三元组、近期记忆和向量四路召回，使用加权 RRF 合并结果
+- 用 `rebuild` 从热区、冷存 Markdown 和遗忘记录重建索引，旧格式权限的恢复条件见[升级说明](docs/recovery.md)
 - LLM 抽取全链：schema 清洗 → isUseful → 四分类判重（redundant / update / uncertain / new）
 - dream 巩固：激活结算、差分衰减、冷存归档、补嵌闭环
-- 多域隔离 + 会话路由 + 来源信任档位（trusted / unverified）
-- 331 条测试全绿（`npm test` 可复现），故障注入覆盖锁生命周期 / worker 崩溃 / 竞态窗口（见 docs/INVARIANTS.md 的不变量清单）
+- 按会话控制私密条目。普通条目遵守项目的多域检索配置
+- 提供只读 `doctor` 检查，故障注入覆盖写锁接管、重建回滚、冷存迁移与宿主卸载
 
 ## 安装
 
-要求：**Node ≥ 22**（better-sqlite3 13.x 与 usearch 2.26.x 的 engines 均要求 Node 22+，别用 20 硬装）。
+需要 **Node.js 22 或更新版本**。仓库的持续集成使用 Node.js 22 和 24。
 
 ```bash
 git clone https://github.com/SJMakima/dsh-memory-kernel.git
 cd dsh-memory-kernel
-npm install        # 三个原生依赖 better-sqlite3 / sqlite-vec / usearch 均有预编译，Windows 可直接装
-npm test           # 331 条用例全绿即装好
+npm ci --ignore-scripts
+npm test
+npm run eval:privacy
 ```
 
-三个原生依赖的降级行为都是**已定义行为**，装不上不阻塞使用：
+以上命令适用于有对应预编译文件的平台。锁文件中的 `better-sqlite3` 和 `usearch` 已包含 Windows x64、Linux x64 等平台的二进制文件。`--ignore-scripts` 只作用于本次安装，避免 npm 额外调用 `node-gyp` 查找本机编译器。支持 `allowScripts` 的 npm 也能用 `npm ci` 直接安装这两个锁定版本。其他平台需要自行编译时见 [安装说明](CONTRIBUTING.md#原生依赖)。
 
-- `better-sqlite3`：必装（派生层的存储引擎），无预编译的平台需本地编译（要 C++ 工具链）。
-- `sqlite-vec`：装不上时向量路自动降级为三路召回，其余功能不受影响。
-- `usearch`：可选加速（SIMD 精确扫描，8 万条 8~10ms）。装不上时内存索引层自动禁用，向量路回到逐查询取 BLOB 的 vec0 路径（慢但结果一致）。
+只有 SQLite 驱动是必需的。向量库和加速库可以按环境选装。
 
-**测试分层**：`npm test` 是通用内核测试（不依赖 DSH 宿主，CI 直接跑）；`replay/` 目录下是**宿主生命周期专项**（cordis 时序复现、真实 apply 故障注入），需要真实宿主依赖（`@deepseek-ai/cordis`，可用 `CORDIS_PATH` 指定路径），手动运行：`node replay/cordis-fiber-replay.mjs`。CI 不跑宿主专项——这是有意分层，不是遗漏。
+- `better-sqlite3` 存储派生索引。没有预编译包的平台需要本地 C++ 工具链。
+- `sqlite-vec` 提供向量查询。缺少它时保留全文、三元组和近期记忆三条路径。
+- `usearch` 加速内存精确扫描。缺少它时向量查询沿用 SQLite 路径。
 
-> 版本说明：`package.json` 的 `0.1.0` 是 npm 包 / API 版本；内核实现版本沿 `CHANGELOG.md` 的 `4.31.x` 版本链（当前 `4.31.21.1`）。两者不是一个东西。
+`npm test` 检查内核和适配层的调用边界。完整向量测试需要可选依赖。精简安装和 Cordis 的隔离回放步骤见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+> npm 包和 API 版本为 `0.1.0`。上一个内核里程碑为 `4.31.21.1`。本次更新随仓库源码提供，沿用现有版本号。
 
 ## 快速开始（CLI）
 
@@ -43,7 +52,14 @@ node bin/dsh-memory.js context <entry_id>      # 取原文上下文
 node bin/dsh-memory.js stats                   # 行数/冷存/向量/嵌入状态
 ```
 
-数据默认落在 `~/memory-kernel`（设了 `$DSH_HOME` 则在其下）；域目录首次写入自动创建，见 §1.5。
+CLI 默认使用 `~/memory-kernel`。设置 `DSH_HOME` 后默认目录为 `$DSH_HOME/memory-kernel`。DSH 插件可以配置其他路径，检查时请明确指定已有资料目录。
+
+```bash
+node bin/dsh-memory.js doctor --root "/path/to/memory-root"
+node bin/dsh-memory.js search "咖啡" --root "/path/to/memory-root" --domain local --shared
+```
+
+`doctor` 只输出数量和处理建议。错误时退出码为 1。`--shared` 用于只读查询，库不存在时会退出。普通命令会初始化内核，可能触发索引重建。
 
 ## 快速开始（作为库用）
 
@@ -53,25 +69,28 @@ import { createKernel, defineDomain, createHashEmbedder } from 'dsh-memory-kerne
 const kernel = await createKernel({
   config: { storage: { root: '/path/to/memory-root' } },
   domains: [defineDomain({ id: 'my-domain', dir: '/path/to/archive' })],
+  singleWriter: true,
   embedder: createHashEmbedder(1024),   // 换成真模型才有语义召回，见 §1 的说明
 });
-await kernel.init();
+try {
+  await kernel.init();
 
-await kernel.remember({
-  domainId: 'my-domain',
-  text: '用户喜欢喝咖啡，每天两杯',
-  entryType: 'fact',
-  topicTags: ['偏好'],
-  triples: [{ subject: '用户', attribute: '偏好', value: '咖啡' }],
-  sourceRef: { adapter_id: 'my-domain', locator: 'my-domain:fact-1' },
-  provenance: { session_id: 'my-domain:s1', message_ids: [], extract_task_id: 'manual',
-                model_version: 'manual', extracted_at: Date.now(), source_content_hash: '' },
-});
+  await kernel.remember({
+    domainId: 'my-domain',
+    text: '用户喜欢喝咖啡，每天两杯',
+    entryType: 'fact',
+    topicTags: ['偏好'],
+    triples: [{ subject: '用户', attribute: '偏好', value: '咖啡' }],
+    sourceRef: { adapter_id: 'my-domain', locator: 'my-domain:fact-1' },
+    provenance: { session_id: 'my-domain:s1', message_ids: [], extract_task_id: 'manual',
+                  model_version: 'manual', extracted_at: Date.now(), source_content_hash: '' },
+  });
 
-const r = await kernel.search({ sessionId: 'my-domain:s1', query: '咖啡' });
-console.log(r.entries[0].text);       // 命中条目（带出处、权重、三元组）
-
-await kernel.close();
+  const r = await kernel.search({ sessionId: 'my-domain:s1', query: '咖啡' });
+  console.log(r.entries[0].text);       // 命中条目（带出处、权重、三元组）
+} finally {
+  await kernel.close();
+}
 ```
 
 接宿主（provide / registerTool / hook 约定或 DSH cordis 插件）见 §2 与 §0.5。
@@ -82,7 +101,7 @@ await kernel.close();
 
 `DSH-memory-kernel-HLD-LLD-v4.10` 的可运行实现，文档的 P0-0 → P3+ 全部分期已落地：
 
-- **P0-0**：附录 B 的纯函数基线，不接 SQLite 就能跑（`npm test` 里 24 条断言）
+- **P0-0** 包含无 SQLite 依赖的纯函数基线。
 - **P0a**：单进程骨架 + Markdown 真相源 + SQLite 派生层 + 四路召回 + 加权 RRF + 三段组装 + dream + 全量重建
 - **P1**：embedding worker 线程（§11.1 的预热/崩溃/超时四条约）+ 补嵌闭环（§18）
 - **P0b**：`memory_extract` 全链 —— LLM 抽取（schema 清洗 + 重试）→ isUseful → 四分类（redundant/update/uncertain/new）→ 落盘
@@ -92,8 +111,8 @@ await kernel.close();
 不做的事：**ANN**。rescore 索引上游无发布版，HNSW 在 300 维下召回只有 88%（分布一变就掉到 11%）——精确 SIMD 扫描召回 100% 且更快，没有它的位置。真要百万级再旁路接 HNSW，别自己改 sqlite-vec。
 
 ```bash
-npm install                    # better-sqlite3 必装；sqlite-vec / usearch 为可选依赖，装不上有已定义降级
-npm test                       # 331 条：基线 / 端到端 / 插件 / audit / 向量 / 内存索引 / worker / P0b / P2 / P3 / 配置分类 / Phase 1 闸门与接口语义
+npm ci --ignore-scripts        # 使用锁文件和平台预编译包
+npm test                       # 内核回归、集成测试和门面检查
 npm run eval                   # P2+P3 校准报告 → eval/report.md（支持 --dataset 真实标注集 / --root 真实库）
 npm run demo                   # 跑一遍抽取→写入→检索→组装→dream→重建，产物在 ./.demo
 
@@ -115,7 +134,7 @@ npm run cli -- search "咖啡"
 
 ```bash
 npm run sync:dsh          # 仓库 → ~/.dsh/plugins/dsh-memory-kernel（同步后需重启 dsh web）
-npm run sync:dsh:check    # 只看差异不写
+npm run sync:dsh:check    # 只核对映射内的文件，有差异时退出码为 1
 ```
 
 - 宿主规则明细见 `docs/host-compat-matrix.md` 的"实测补充"（render 必须在 output 内、
@@ -131,7 +150,7 @@ npm run sync:dsh:check    # 只看差异不写
 不想接宿主时，用 CLI 直接当"本地记忆库"用：
 
 ```bash
-npm install
+npm ci --ignore-scripts
 
 # 写一条记忆（--triple 可给多个；不写三元组也能存，只是走不了四分类的查表判重）
 node bin/dsh-memory.js remember "用户喜欢喝咖啡，每天两杯" \
@@ -370,8 +389,8 @@ md 片段（真相源，可重放）
 node examples/demo.js          # 输出 Markdown 真相源 + 组装结果 + dream 各步结果
 ```
 
-- **删库重建**：删掉 `index.db*` 后重启，`init()` 检测空表就 `rebuildAll`。`files` 表是**整表重建**（先清后写），不会留下幽灵分片。
-- **手改 Markdown**：只改 `state` 块安全；改 `text` / `triples` 必须同时把 `signature` 置 null 或重签，否则 `requireSignature` 域会静默排除该条（`audit/signature-failures.log`）。
+- **重建前先备份。** 停止写入，保存整个资料目录和外置数据库。用 `doctor` 检查来源，再在副本上用原域和原模型配置重建。旧权限、待确认队列与部分运行数据可能仅存在于原库。详见[恢复步骤](docs/recovery.md)。
+- **手改 Markdown 后核验。** 修改正文、三元组、来源或时间可能使签名失效。使用可信写入流程更正，再确认原会话能正常取回。
 - **冷存**：`coldThreshold` / `coldIdleMs` 调的是"热检索池多大"，不是"记多久就忘"；`include_cold=true` 仍能取回，且不计入 500ms 预算。
 - **向量没接上先看两个地方**：`stats` 里的 `vecPending`（>0 说明有条目还没向量化）与 `embeddingReady`；`backfill` 手动补，或等下外审 dream。
 - **P2 校准**：`npm run eval` 生成 `eval/report.md`；真实数据攒够后 `npm run eval -- --dataset 标注.jsonl --root 真实库` 重跑定稿。报告里"不敏感"的权重不要动——没有抓手就保持文档起步值。

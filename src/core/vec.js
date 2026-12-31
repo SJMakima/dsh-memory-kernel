@@ -64,7 +64,8 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
 
   const cacheGet = db.prepare('SELECT embedding FROM embedding_cache WHERE text_hash = ? AND model_id = ? AND dim = ?');
   const cachePut = db.prepare(`INSERT INTO embedding_cache(text_hash, embedding, model_id, dim)
-                               VALUES (?, ?, ?, ?) ON CONFLICT(text_hash) DO UPDATE SET embedding = excluded.embedding`);
+                               VALUES (?, ?, ?, ?) ON CONFLICT(text_hash) DO UPDATE SET
+                               embedding = excluded.embedding, model_id = excluded.model_id, dim = excluded.dim`);
 
   async function embedTexts(rawTexts) {
     // 入嵌统一剥日期时间（【全链路唯一入嵌口】：存储/判重/rebuild/查询四侧一致）——
@@ -75,7 +76,7 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
     const missing = [];
     texts.forEach((t, i) => {
       const row = cacheGet.get(sha256(t), cfg.embedding.model, dim);
-      if (row) {
+      if (row && row.embedding.byteLength === dim * Float32Array.BYTES_PER_ELEMENT) {
         const b = row.embedding;
         out[i] = new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
       } else missing.push(i);
@@ -87,7 +88,7 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
         const v = vectors?.[j];
         if (!v || v.length !== dim) return;
         out[idx] = v;
-        cachePut.run(sha256(texts[idx]), Buffer.from(v.buffer, v.byteOffset, v.byteLength), cfg.embedding.model, dim);
+        if (!db.readonly) cachePut.run(sha256(texts[idx]), Buffer.from(v.buffer, v.byteOffset, v.byteLength), cfg.embedding.model, dim);
       });
     } catch {
       // 嵌入失败 → 该轮无向量；调用方按"模型未就绪"降级，日志标 vec:not-ready
@@ -121,6 +122,8 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
    * 绝不在失败时返回 [] —— 那会被上层读成"向量路没有命中"，把召回静默吃掉。
    */
   function memSearch(q, domainId, k) {
+    // 旁路不能看到另一连接对本进程缓存的增删，直接查询当前 SQLite 快照。
+    if (db.readonly) return null;
     if (!memIndex.enabled) return null;
     if (memRefused.has(domainId)) return null;
     if ((memRetry.get(domainId) ?? 0) >= MEM_RETRY_MAX) return null;
@@ -306,27 +309,31 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
    * 删不掉的那条向量会永远留在 KNN 结果里（表现为"召回里混着已删除的 id"）。
    */
   function remove(entryId, domainId) {
-    if (!enabled) return;
+    // 没有嵌入模型时，已存在的向量仍要随遗忘和冷存一起移除。
+    if (!vec.enabled) return false;
     if (!vec.canPartition) {
       const table = domainId ? safeTable(domainId) : null;
       if (table) {
-        try { db.prepare(`DELETE FROM ${table} WHERE entry_id = ?`).run(entryId); } catch { /* 表可能未建 */ }
+        const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+        const removed = exists && db.prepare(`DELETE FROM ${table} WHERE entry_id = ?`).run(entryId).changes > 0;
         memIndex.remove(domainId, entryId);
-        return;
+        return Boolean(removed);
       }
+      let removed = false;
       for (const r of db.prepare('SELECT domain_id FROM vec_shards').all()) {
-        try { db.prepare(`DELETE FROM ${safeTable(r.domain_id)} WHERE entry_id = ?`).run(entryId); } catch { /* 表可能未建 */ }
+        if (remove(entryId, r.domain_id)) removed = true;
       }
       // 不知道删的是哪个域 → 整层丢弃。残留的后果是"召回里混着已删除的 id"，
       // 宁可下外审重灌一次（几十~几百 ms），也不能让已删条目继续被检索出来。
       memIndex.clear('remove-unknown-domain');
       memRefused.clear();
       memRetry.clear();
-      return;
+      return removed;
     }
-    db.prepare('DELETE FROM entries_vec WHERE entry_id = ?').run(entryId);
+    const removed = db.prepare('DELETE FROM entries_vec WHERE entry_id = ?').run(entryId).changes > 0;
     if (domainId) memIndex.remove(domainId, entryId);
     else { memIndex.clear('remove-unknown-domain'); memRefused.clear(); memRetry.clear(); }
+    return removed;
   }
 
   /**
@@ -361,6 +368,19 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
    * 漏了这步的后果不是变慢，是**张冠李戴**（旧 flat 的 id 映射已与库脱节，
    * 查 A 返回 B 且不报错）——那种错误比慢 60ms 严重得多。
    */
+  // 清理当前向量布局的实际表，不能让每域一表的旧版路径残留冷存或已遗忘向量。
+  function clearStorage() {
+    if (vec.canPartition) {
+      db.exec('DELETE FROM entries_vec');
+      return;
+    }
+    fallbackTables.clear();
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE '%USING vec0(%'").all();
+    for (const { name } of tables) {
+      if (/^entries_vec_[A-Za-z0-9_]+$/.test(name)) db.exec(`DELETE FROM "${name}"`);
+    }
+  }
+
   function resetIndex(reason = 'rebuild') {
     memIndex.clear(reason);
     memRefused.clear();
@@ -368,8 +388,10 @@ export function createVec({ db, cfg, vec, embedder, audit }) {
   }
 
   return {
-    enabled, dim, embedTexts, embedQuery, search, upsert, remove, shardCount, isReady,
-    mode, resetIndex,
+    enabled, dim, hasEmbedder: Boolean(embedder), canPartition: vec.canPartition,
+    get storageAvailable() { return !!vec.enabled; },
+    embedTexts, embedQuery, search, upsert, remove, shardCount, isReady,
+    mode, resetIndex, clearStorage,
     indexStats: () => memIndex.stats(),
   };
 }

@@ -15,9 +15,10 @@
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { types } from 'node:util';
 import { loadConfig, DEFAULTS } from './config.js';
 import { applyConfigPatch } from './config-classes.js';
-import { openDatabase, recreateVecTable } from './storage/db.js';
+import { openDatabase } from './storage/db.js';
 import { createAudit } from './storage/audit.js';
 import { createFileStore } from './storage/files.js';
 import { createDomainRegistry } from './core/domains.js';
@@ -36,8 +37,8 @@ import { createDiary } from './core/diary.js';
 import { rebuildAll } from './core/rebuild.js';
 import { loadEntry } from './core/entry.js';
 import { isSelfContained, classifyIntent } from './pure/ranking.js';
-import { getVocab } from './core/vocab.js';
-import { newUlid, setAttributeAliases, setSynonymGroups } from './pure/normalize.js';
+import { getVocab, lexiconFor } from './core/vocab.js';
+import { newUlid } from './pure/normalize.js';
 import { detectVerified, updateTrustLogit } from './core/security.js';
 import { createEmbeddingWorkerClient } from './core/embedding-client.js';
 import { createLexVecEmbedder } from './adapters/lexvec-embedder.js';
@@ -50,30 +51,27 @@ import { createLlmRouter } from './adapters/llm-router.js';
 
 export async function createKernel(options = {}) {
   const cfg = loadConfig(options.config ?? {});
-  setAttributeAliases(cfg.write.attributeAliases);   // 【冲突治理 §2.2】attribute 同义折叠表生效
-  setSynonymGroups(cfg.retrieve.synonymGroups);       // 【检索增强】查询同义词典生效
-  await fs.mkdir(cfg.storage.root, { recursive: true });
-  await fs.mkdir(path.join(cfg.storage.root, 'domains'), { recursive: true });
-  await fs.mkdir(path.join(cfg.storage.root, 'shared_core'), { recursive: true });
-
-
-  const audit = createAudit(cfg.storage.root);
+  const { setAttributeAliases, setSynonymGroups } = lexiconFor(cfg);
+  const forceReadonly = options.readOnly === true;
+  if (!forceReadonly) await fs.mkdir(cfg.storage.root, { recursive: true });
 
   // 【R-159】单写者契约（可选启用）：锁在 openDatabase 之前拿，失败即抛——
   // 第二个写实例不允许"开库后才发现"，那会留下"已打开但没归属"的 db 句柄。
   // 只读旁路实例（allowShared）并行允许；默认关闭以保持既有行为，宿主/CLI 显式开启。
   let writerLock = null;
-  if (options.singleWriter) {
+  if (options.singleWriter && !forceReadonly) {
     writerLock = await acquireWriterLock(cfg.storage.root, {
       kernelVersion: options.kernelVersion ?? '0.1.0',
       allowShared: options.singleWriter === 'shared',
     });
     if (!writerLock.acquired && options.singleWriter === 'shared') writerLock = null;   // shared 探测到活锁 = 本实例只读
   }
-  // shared 旁路在别的进程持锁时：读全放行，写动作（含 rebuild/forget/dream）明确报错，绝不静默降级
+  const readonly = forceReadonly || (options.singleWriter === 'shared' && !writerLock);
+  const audit = createAudit(cfg.storage.root, { readonly });
+  // 只读实例的整段生命周期禁止落盘，即使持锁者退出也不会自动晋升。
   const requireWriter = () => {
-    if (options.singleWriter === 'shared' && !writerLock) {
-      throw new Error('本实例以只读旁路打开（另一进程持有 writer.lock，R-159 单写者契约）：写入/rebuild/forget/dream 不可用');
+    if (readonly) {
+      throw new Error('本实例以只读旁路打开（R-159 单写者契约），不允许写入、重建、遗忘或巩固');
     }
   };
 
@@ -83,11 +81,35 @@ export async function createKernel(options = {}) {
   // rebuild 运行期写入口（remember/forget/dream/append*）一律明确拒绝，完成后重试。
   // init 内的 bootstrap/dimMismatch rebuild 不需要此标志：那时 kernel 尚未返回，外部无入口。
   let rebuildRunning = false;
+  const inFlight = new Set();
+  function track(result) {
+    if (result?.then) {
+      inFlight.add(result);
+      const done = () => inFlight.delete(result);
+      result.then(done, done);
+    }
+    return result;
+  }
   const assertStableForWrite = () => {
+    if (closePromise) throw new Error('kernel 已关闭或正在关闭');
     if (rebuildRunning) {
       throw new Error('rebuild 进行中：写入/遗忘被拒绝（防 files 映射撕裂）——等 rebuild 完成后重试');
     }
   };
+
+  // 同一份门面同时服务分组和历史别名。保留同步方法的同步报错、异步方法的拒绝语义。
+  function guardWrite(fn) {
+    const invoke = (...args) => { requireWriter(); return fn(...args); };
+    const call = types.isAsyncFunction(fn) ? async (...args) => invoke(...args) : invoke;
+    return (...args) => {
+      assertStableForWrite();
+      return track(call(...args));
+    };
+  }
+  function guardService(service, reads) {
+    return Object.fromEntries(Object.entries(service).map(([name, value]) =>
+      [name, typeof value !== 'function' || reads.includes(name) ? value : guardWrite(value)]));
+  }
 
   // 【R-159.1】构造期全路径资源守护：从锁获取成功到 kernel 对象完整构造之间，任何一步失败
   // 都必须回收已建资源（先收 embedder/worker，再关 db，最后释放写锁）——不留"半初始化"
@@ -95,7 +117,7 @@ export async function createKernel(options = {}) {
   let embedder = null;
   let closeDb = null;
   let closePromise = null;   // close 幂等标志（R-159.1）：声明必须在 return 之前
-  let ignore;
+  let closeSettled = false;
   let domains;
   let security;
   let vec;
@@ -124,7 +146,11 @@ export async function createKernel(options = {}) {
     // 【R-159.1 问题 1】git init / .gitignore 属 root 写操作，必须在锁获取之后执行——
     // 锁前只保留无害的目录准备（mkdir recursive 幂等）。锁的生效从启动第一步就开始。
     if (writerLock?.stale) await audit.write('root-lock', { event: 'stale-taken-over', previousHolder: writerLock.previousHolder ?? null });
-    if (options.gitInit !== false) {
+    if (!readonly) {
+      await fs.mkdir(path.join(cfg.storage.root, 'domains'), { recursive: true });
+      await fs.mkdir(path.join(cfg.storage.root, 'shared_core'), { recursive: true });
+    }
+    if (!readonly && options.gitInit !== false) {
       await fs.access(path.join(cfg.storage.root, '.git')).catch(async () => {
         const { execFile } = await import('node:child_process');
         const { promisify } = await import('node:util');
@@ -132,8 +158,8 @@ export async function createKernel(options = {}) {
       });
     }
     // keys/ 与 *.db 不入 git
-    ignore = path.join(cfg.storage.root, '.gitignore');
-    await fs.access(ignore).catch(() =>
+    const ignore = path.join(cfg.storage.root, '.gitignore');
+    if (!readonly) await fs.access(ignore).catch(() =>
       fs.writeFile(ignore, 'keys/\n*.db\n*.db-wal\n*.db-shm\n', 'utf8'));
     // 【检索增强】嵌入后端 kernel 侧同源恢复：embedding-settings.json 是宿主自管落盘
     // （宿主 Config volatile 通道断），但只有宿主读它 = 旁路实例（导入器/CLI 等 headless
@@ -180,6 +206,7 @@ export async function createKernel(options = {}) {
     // 锁残留 = 同进程后续启动全部 fail-closed（持锁 pid 存活判定）。I10 锁生命周期无泄漏。
     ({ db, vec: vecInfo, close: closeDb } = openDatabase({
       dbPath: cfg.storage.dbPath,
+      readonly,
       modelId: cfg.embedding.model,
       dim: embedder?.dim ?? cfg.embedding.dim,
       enableVec: options.enableVec !== false,
@@ -216,10 +243,10 @@ export async function createKernel(options = {}) {
       db, cfg, vec, files, audit, security, domains, write, transcript, inner, diary, reranker: options.reranker, gate,
     });
     dream = createDream({ db, cfg, vec, files, audit, domains, write, llm, diary, inner, transcript, emotions });
-    assembler = createAssembler({ db, cfg, audit, domains, emotions });
+    assembler = createAssembler({ db, cfg, audit, domains, emotions, gate, security });
     // 【R-164.2】认知派生层：L2 场景派生 MVP（纯函数全量重算，AD-01/05/06 见 cognitive.js 文件头）。
     // 【R-164.4】注入 domains/gate：inspectFor 的域路由（I13）与来源闭包可见性判定与检索同源。
-    cognitive = createCognitive({ db, cfg, audit, domains, gate });
+    cognitive = createCognitive({ db, cfg, audit, domains, gate, security });
 
     // P0b：LLM 注入式接入（transport 见 adapters/llm-chat.js）。不注入就没有 extract 入口，
     // remember（手写候选）照常可用 —— 两条入口共用同一条落盘管线。
@@ -237,10 +264,13 @@ export async function createKernel(options = {}) {
     async function init() {
       // 冷启动分两档：就绪标志只等"骨架 + 索引"（<2s），模型加载单独计时（§6 / §11.1）
       const empty = db.prepare('SELECT COUNT(*) AS c FROM entries').get().c === 0;
-      if (empty) {
+      if (readonly) {
+        // 只读打开空库或不同维度的库也不能触发 bootstrap 或模型迁移。
+      } else if (empty) {
         const result = await rebuildAll({ db, cfg, files, vec, vecInfo, audit, domains });
+        if (!db.prepare('SELECT 1 FROM diary LIMIT 1').get()) result.diary = await replayDiaries();
         await audit.dream({ event: 'bootstrap-rebuild', ...result });
-      } else if (vecInfo.dimMismatch && !embedder) {
+      } else if (vecInfo.dimMismatch && !vec.enabled) {
         // 无嵌入后端的旁路实例（导入器/CLI）撞上维度不匹配：**绝不能重建**——重建 = 把库里
         // 的真向量按错误维度洗成空（不可逆数据丢失）。降级为本实例禁用向量路（写入不带向量、
         // 检索走三路），mismatch 留给带正确后端的宿主实例处理。
@@ -250,11 +280,8 @@ export async function createKernel(options = {}) {
         // 维度与 model_meta 不一致 → 拒绝服务并触发全量重建（§18）。
         // ⚠ 必须重建**表结构**（DROP+CREATE）：DELETE 只清数据，旧表的 vec0 维度声明还在，
         // 新维度向量灌进去直接 SqliteError（实测：1024 表 vs lexvec 32 维）。
-        recreateVecTable(db, { dim: embedder?.dim ?? cfg.embedding.dim });
-        db.exec('DELETE FROM vec_shards');
+        // 表结构和 model_meta 同步放到预检后的替换事务，失败时保留整套旧索引。
         const result = await rebuildAll({ db, cfg, files, vec, vecInfo, audit, domains });
-        db.prepare('UPDATE model_meta SET model_id = ?, dim = ?, created_at = ? WHERE id = 1')
-          .run(cfg.embedding.model, embedder?.dim ?? cfg.embedding.dim, Date.now());
         await audit.dream({ event: 'dim-mismatch-rebuild', ...result });
       }
       ready = true;
@@ -271,10 +298,10 @@ export async function createKernel(options = {}) {
       // 预热成功后接着补嵌（§18）：把预热窗口里写进来、还没向量的条目补齐，仍是 fire-and-forget。
       if (embedder?.warmup) {
         embReady = embedder.warmup().then(async (ok) => {
-          if (ok) {
-            await sweepEmbeddings().catch(() => null);
+          if (ok && !readonly && !rebuildRunning && !closePromise) {
+            await track(sweepEmbeddings()).catch(() => null);
             // 【R-141】启动回填：嵌入器就绪后，把历史上没有向量的原话补齐（后台跑，不挡启动）
-            transcript.backfillVectors(1000).catch(() => null);
+            if (!rebuildRunning && !closePromise) track(transcript.backfillVectors(1000)).catch(() => null);
           }
           return ok;
         });
@@ -296,6 +323,7 @@ export async function createKernel(options = {}) {
     async function sweepEmbeddings({ rounds = 3, gapMs = 150 } = {}) {
       let last = null;
       for (let i = 0; i < rounds; i++) {
+        if (rebuildRunning || closePromise) break;
         last = await write.backfillEmbeddings().catch(() => null);
         if (!last || last.scanned > 0) break;
         await new Promise((r) => setTimeout(r, gapMs));
@@ -396,7 +424,8 @@ export async function createKernel(options = {}) {
     async function search(req = {}) {
       if (!ready) throw new Error('kernel not ready');
       const sessionId = req.sessionId ?? req.domain;
-      const domain = domains.routeDomain(sessionId) ?? domains.get(req.domain);
+      const domain = typeof sessionId !== 'string' || !sessionId.trim() || cfg.plugin.blockedSessions?.includes(sessionId)
+        ? null : domains.routeDomain(sessionId);
       if (!domain) return { domain: null, entries: [], contexts: [], intent: 'factual', elapsedMs: 0, coldScanMs: 0, opsQuery: !!req.includeCold };
       return retrieve.retrieve({
         ...req,
@@ -429,20 +458,29 @@ export async function createKernel(options = {}) {
       return { entry: e, original };
     }
 
+    // Agent 工具必须以宿主会话核对条目。未获准与不存在返回同样的结果，不读取原始上下文。
+    async function forgetFor(entryId, request = {}) {
+      if (!cfg.plugin.enabled || !gate.canForget({
+        entryId, request, domains, security, loadEntry: (id) => loadEntry(db, id),
+      })) return { forgotten: false, entryId, positions: {}, tombstone: null };
+      return forgetter.forget(entryId, { confirmId: request.confirmId, reason: request.reason });
+    }
+
     /**
      * `agent/pre-step`：自包含短路（唯一判定点 [R-45]）→ 检索 → 三段组装。
      * 返回的 messages 已剥离历史动态段并注入本轮动态段。
      */
-    async function preStep({ sessionId, messages, includeCold = false, minPersistence, topK }) {
+    async function preStep({ sessionId, messages, includeCold = false, minPersistence, topK, viewer, userId }) {
       // 总开关闸门：**整条短路**，不是"只跳过检索"。guide + 稳定段里全是记忆，
       // 组装了再丢弃等于掩耳盗铃；历史轮里已注入的 <memory_context> 也必须剥掉，
       // 否则上外审漏进上下文的记忆在禁用后还在漏（验收：拼装结果里没有任何记忆相关字符串）。
-      if (!cfg.plugin.enabled) {
+      if (!cfg.plugin.enabled || cfg.plugin.blockedSessions?.includes(sessionId)) {
         return { skipped: 'disabled', system: '', messages: assembler.stripHistoricalDynamic(messages) };
       }
       const query = lastUserText(messages);
-      const domain = domains.routeDomain(sessionId);
-      if (!domain) return { skipped: 'no-domain', system: '', messages };
+      const domain = typeof sessionId === 'string' && sessionId.trim() ? domains.routeDomain(sessionId) : null;
+      if (!domain) return { skipped: 'no-domain', system: '', messages: assembler.stripHistoricalDynamic(messages) };
+      const request = { sessionId, viewer: viewer ?? userId ?? null };
 
       // 先剥离历史动态段，再算"工作记忆"——否则上外审的 `<memory_context>` 会被当成
       // 外审对话内容再抄进本轮动态段（上下文里出现嵌套的记忆块）。
@@ -452,16 +490,16 @@ export async function createKernel(options = {}) {
         // 短路只影响动态段；system prompt（guide + 稳定段）仍要注入
         return {
           skipped: 'self-contained',
-          system: assembler.systemPrompt(domain.id),
-          messages,
+          system: assembler.systemPrompt(domain.id, request),
+          messages: stripped,
         };
       }
 
       const result = await retrieve.retrieve({
-        sessionId, query, includeCold, minPersistence, topK, requestId: newUlid(),
+        ...request, query, includeCold, minPersistence, topK, requestId: newUlid(),
       });
       const out = assembler.assemble({
-        sessionId, messages: stripped, result, recentTurns: recentTurns(stripped),
+        ...request, messages: stripped, result, recentTurns: recentTurns(stripped),
       });
       return { ...out, result, skipped: null };
     }
@@ -471,13 +509,14 @@ export async function createKernel(options = {}) {
      * 命中**不**更新 trust（ADR-11）。
      */
     async function postStep({ sessionId, userMessage, requestId }) {
+      if (readonly || rebuildRunning || closePromise) return { updated: false, skipped: readonly ? 'read-only' : 'busy' };
       // 闸门：禁用时巩固信号与 verified 绑定都不采样（identity 指标在 dream 第 10 步，由 dream 闸门覆盖）
-      if (!cfg.plugin.enabled) return { updated: false, skipped: 'disabled' };
+      if (!cfg.plugin.enabled || cfg.plugin.blockedSessions?.includes(sessionId)) return { updated: false, skipped: 'disabled' };
       const domain = domains.routeDomain(sessionId);
       if (!domain) return { updated: false };
 
       if (cfg.trust.verifiedEnabled && requestId && detectVerified(userMessage, cfg)) {
-        const row = db.prepare('SELECT entry_ids FROM retrieval_log WHERE request_id = ?').get(requestId);
+        const row = db.prepare('SELECT entry_ids FROM retrieval_log WHERE request_id = ? AND domain_id = ?').get(requestId, domain.id);
         if (row) {
           const [first] = JSON.parse(row.entry_ids);
           if (first) {
@@ -612,8 +651,9 @@ export async function createKernel(options = {}) {
         if (!e) continue;
         const patched = { ...e, superseded_by: keepEntryId };
         // 真相源先落（与 handleUpdate 同序）[R-82]：Markdown 的 state 块里有 superseded_by
-        await write.writeMarkdownAtomic(patched, await files.locateEntryPath(e));
+        const file = await write.writeMarkdownAtomic(patched, await files.locateEntryPath(e));
         db.prepare('UPDATE entries SET superseded_by = ? WHERE id = ?').run(keepEntryId, id);
+        await files.refreshFileSha(file);
       }
       await audit.write('identity-aligned', { domainId, subjectKey, attribute, keepEntryId, superseded: losers });
       return { aligned: losers.length, keepEntryId, superseded: losers };
@@ -626,19 +666,22 @@ export async function createKernel(options = {}) {
     memory = {
       search, context,
       // 【故障注入审计】写入口在 rebuild 运行期一律拒绝（见 assertStableForWrite 注释）；
-      // 读入口（search/context/transcript/inner/emotions/diary/extract 等）不受影响。
-      remember: (c, opts) => { assertStableForWrite(); return remember(c, opts); },
-      extract, preStep, postStep, intentOf,
-      appendTranscript: (...a) => { assertStableForWrite(); return appendTranscript(...a); },
-      appendInner: (...a) => { assertStableForWrite(); return appendInner(...a); },
-      appendEmotionSelf: (...a) => { assertStableForWrite(); return appendEmotionSelf(...a); },
-      transcript, inner, emotions, diary,
-      write,   // 写管线本体（R-149 确认队列等治理动作经此）——"写走管线"铁律的管线就是它
+      // 纯读入口不受影响。extract 可能写入候选或记忆，同样要求写权限。
+      remember: guardWrite(remember),
+      extract: guardWrite(extract), preStep, postStep, intentOf,
+      appendTranscript: guardWrite(appendTranscript),
+      appendInner: guardWrite(appendInner),
+      appendEmotionSelf: guardWrite(appendEmotionSelf),
+      transcript: guardService(transcript, ['search', 'searchVec', 'stats']),
+      inner: guardService(inner, ['search', 'range', 'stats', 'enabled']),
+      emotions: guardService(emotions, ['range', 'stats']),
+      diary: guardService(diary, ['get', 'search', 'searchAsync', 'recent', 'stats', 'enabled']),
+      write: guardService(write, ['confirmQueue', 'usefulnessIssue', 'consumePending']),
       // 【R-164.2】认知派生层（域内检查器：rebuild 是写操作挂 assertStableForWrite；
       // inspect/stats 只读；rebuildFromScratch 是 T06 重建通道，同样写挂）
       cognitive: {
-        rebuild: async (...a) => { assertStableForWrite(); return cognitive.rebuild(...a); },
-        rebuildFromScratch: async (...a) => { assertStableForWrite(); return cognitive.rebuildFromScratch(...a); },
+        rebuild: guardWrite(cognitive.rebuild),
+        rebuildFromScratch: guardWrite(cognitive.rebuildFromScratch),
         inspect: (...a) => cognitive.inspect(...a),
         inspectFor: (...a) => cognitive.inspectFor(...a),       // 【R-164.4】主体级授权读取（§6.5.1）
         evidenceChain: (...a) => cognitive.evidenceChain(...a), // 【R-164.4】L0→L1 证据链追溯（T01）
@@ -646,11 +689,12 @@ export async function createKernel(options = {}) {
       },
     };
     lifecycle = {
-      init, dream: (...a) => { assertStableForWrite(); return runDream(...a); }, maybeDream,
-      rebuild: (opts) => rebuild(opts),
-      forget: (entryId, opts = {}) => { assertStableForWrite(); return forgetter.forget(entryId, opts); },
+      init, dream: guardWrite(runDream), maybeDream: guardWrite(maybeDream),
+      rebuild: (opts) => track(rebuild(opts)),
+      forget: guardWrite(forgetter.forget),
+      forgetFor: guardWrite(forgetFor),
       tombstonedIds: () => forgetter.tombstonedIds(),
-      drainPending, backfillVectors: (limit) => write.backfillEmbeddings(limit),
+      drainPending: guardWrite(drainPending), backfillVectors: guardWrite(write.backfillEmbeddings),
       close: closeKernel, whenEmbeddingReady,
     };
     domainsApi = {
@@ -669,8 +713,17 @@ export async function createKernel(options = {}) {
       auditSummary: (opts) => audit.summary(opts),
       audit,
       applyConfigPatch: applyPatch,
+      synonymDiagnostics(query) {
+        const { expandAttributeAliases, synonymExtrasFor } = lexiconFor(cfg);
+        const expanded = expandAttributeAliases(query);
+        return {
+          query, expandedQuery: expanded === query ? null : expanded,
+          expansionWords: synonymExtrasFor(query).split(' ').filter(Boolean),
+          enabled: cfg.retrieve.queryExpansion !== false,
+        };
+      },
       listIdentityForks,
-      resolveIdentityFork,
+      resolveIdentityFork: guardWrite(resolveIdentityFork),
       // 向量子系统诊断（只读）：R-137 实际形态 / 分片计数 / model_meta
       vec: { stats: () => vec.indexStats(), shardCount: (id) => vec.shardCount(id), mode: (id) => vec.mode(id), info: vecInfo },
     });
@@ -691,41 +744,41 @@ export async function createKernel(options = {}) {
       vectorMode: (domainId) => vec.mode(domainId),
       files,
       audit,
-      write,
+      write: memory.write,
       retrieve,
-      dream: (...a) => { assertStableForWrite(); return runDream(...a); },
-      maybeDream,
+      dream: lifecycle.dream,
+      maybeDream: lifecycle.maybeDream,
       applyConfigPatch: applyPatch,
       listIdentityForks,
-      resolveIdentityFork,
-      drainPending,
-      backfillVectors: async (limit) => write.backfillEmbeddings(limit),
+      resolveIdentityFork: healthApi.resolveIdentityFork,
+      drainPending: lifecycle.drainPending,
+      backfillVectors: lifecycle.backfillVectors,
       assemble: assembler.assemble,
       invalidateStable: assembler.invalidate,
       // 【R-108】对话流水：宿主钩子负责把每轮新消息丢进来（机械追加，无判断）
-      transcript,
-      appendTranscript: (...a) => { assertStableForWrite(); return appendTranscript(...a); },
+      transcript: memory.transcript,
+      appendTranscript: memory.appendTranscript,
       // 【R-139】内心活动：memory_inner 工具的唯一后端（机械追加，无判断——记的是她自述的动机）
-      inner,
-      appendInner: (...a) => { assertStableForWrite(); return appendInner(...a); },
+      inner: memory.inner,
+      appendInner: memory.appendInner,
       // 【R-142】felt 第一手：memory_inner 自述 → emotion_log(source='self')。
       // 不滤噪不推断；emotion 缺省 = 不写行（null 语义：未自述，绝不补 neutral）
-      emotions,
-      appendEmotionSelf: (...a) => { assertStableForWrite(); return appendEmotionSelf(...a); },
-      diary,
-      remember: (c, opts) => { assertStableForWrite(); return remember(c, opts); },
-      extract,
+      emotions: memory.emotions,
+      appendEmotionSelf: memory.appendEmotionSelf,
+      diary: memory.diary,
+      remember: memory.remember,
+      extract: memory.extract,
       search,
       context,
       preStep,
       postStep,
       intentOf,
       // 【R-156】遗忘闭环：lifecycle 组的第三个写入口（与 dream/rebuild 并列）。confirmId 二次确认。
-      forget: (entryId, opts = {}) => { requireWriter(); assertStableForWrite(); return forgetter.forget(entryId, opts); },
+      forget: lifecycle.forget,
       tombstonedIds: () => forgetter.tombstonedIds(),
       init,
       whenEmbeddingReady,
-      rebuild,
+      rebuild: lifecycle.rebuild,
       close: closeKernel,
       get ready() { return ready; },
       // 【R-159】锁状态透出（诊断面）：{acquired, stale, holder, lockPath} | null
@@ -754,7 +807,7 @@ export async function createKernel(options = {}) {
     // 锁释放失败（如临时 EACCES）时**保留 writerLock 引用**（不置空），后续 close() 仅重试锁
     // 释放这一步——恢复入口与幂等语义并存。若锁释放成功则置空；此后再 close 复现首次结果。
     if (closePromise) {
-      if (!writerLock) return closePromise;   // 无待重试的锁（已释放/本就无锁）：复现首次结果
+      if (!closeSettled || !writerLock) return closePromise;
       try {
         await writerLock.release();
         writerLock = null;
@@ -765,6 +818,7 @@ export async function createKernel(options = {}) {
     }
     closePromise = (async () => {
       const errors = [];
+      await Promise.allSettled([...inFlight]);
       try { await embedder?.close?.(); } catch (e) { errors.push(e); }   // 先收 worker，再关库（否则 RPC 回包可能打到已关的连接上）
       try { await audit.flush(); } catch (e) { errors.push(e); }
       try { closeDb(); } catch (e) { errors.push(e); }
@@ -772,7 +826,7 @@ export async function createKernel(options = {}) {
       try { await writerLock?.release?.(); } catch (e) { lockErr = e; errors.push(e); }   // 【R-159】正常关闭释放写锁（只删自己写的）
       if (!lockErr) writerLock = null;   // 【R-159.7】释放失败保留引用，供后续 close 重试
       if (errors.length) throw errors[0];
-    })();
+    })().finally(() => { closeSettled = true; });
     return closePromise;
   }
   function appendTranscript({ sessionId, domainId, messages, now }) {
@@ -790,22 +844,31 @@ export async function createKernel(options = {}) {
     if (!d) return { written: 0 };
     return emotions.appendSelf({ sessionId, domainId: d, emotion, note, now });
   }
+  async function replayDiaries() {
+    let count = 0;
+    const failedDomains = [];
+    for (const d of domains.list()) {
+      try { count += await diary.rebuildFromMd(d.id); }
+      catch (err) {
+        failedDomains.push(d.id);
+        await audit.write('rebuild', { event: 'diary-replay-failed', domainId: d.id, code: err.code ?? err.name });
+      }
+    }
+    if (count) await audit.write('rebuild', { event: 'diary-replayed', count });
+    return { count, failedDomains };
+  }
+
   async function rebuild(opts) {
-    // 【R-137】rebuild 会 DELETE 全表再重灌、重排 id，内存索引必须先整体失效：
-    // 留着旧 flat 的后果不是变慢，是**张冠李戴**（旧 id→下标 已与库脱节，查 A 返回 B 且不报错）。
-    // 顺序是"先清再重建"：清掉之后 rebuild 里的 upsert 会因域未加载而跳过，正好。
     requireWriter();
+    if (closePromise) throw new Error('kernel 已关闭或正在关闭');
     if (rebuildRunning) throw new Error('rebuild 已在进行中，拒绝重入');
     rebuildRunning = true;
     try {
-      vec.resetIndex('rebuild');
+      // 先阻止新写入，等已获准的写入完成，再拍摄 Markdown 快照。
+      if (inFlight.size) await Promise.allSettled([...inFlight]);
       const r = await rebuildAll({ db, cfg, files, vec, vecInfo, audit, domains }, opts);
-      // 【R-139】日记也是 md 真相源：表从 domains/*/diary/*.md 重灌（幂等，删行重插）
-      try {
-        let diaryN = 0;
-        for (const d of domains.list()) diaryN += await diary.rebuildFromMd(d.id);
-        if (diaryN) await audit.write('rebuild', { event: 'diary-replayed', count: diaryN });
-      } catch { /* 日记重放失败不挡 entries 的 rebuild 结果 */ }
+      // 日记按已注册域独立恢复，异常不吞掉，也不推翻已提交的主索引。
+      r.diary = await replayDiaries();
       return r;
     } finally {
       rebuildRunning = false;

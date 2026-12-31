@@ -50,7 +50,7 @@ export class WriterLockError extends Error {
  * 获取写锁。返回 { acquired, stale, holder, release, lockPath }。
  * - 无锁 → acquired: true（锁文件已创建）
  * - 有锁且持有者活着 → 抛 WriterLockError（明确报错，不排队不静默）
- * - 有锁但持有者已死（进程不在 / processStartTime 不匹配 = PID 复用）→ 接管，stale: true
+ * - 有锁但持有者已死（只在进程已不存在时）→ 接管，stale: true
  * - allowShared: true 时探测到活锁不抛，返回 acquired:false + holder（只读实例用）
  */
 export async function acquireWriterLock(root, {
@@ -61,6 +61,8 @@ export async function acquireWriterLock(root, {
 } = {}) {
   const lockPath = path.join(root, LOCK_FILE);
   const rootId = await computeRootId(root);
+  let previousHolder = null;
+  let retryOpen = true;
 
   for (;;) {
     const payload = JSON.stringify({
@@ -71,20 +73,32 @@ export async function acquireWriterLock(root, {
     try {
       // O_EXCL：创建即原子占位——两个进程同时抢，只有一个成功
       fd = fs.openSync(lockPath, 'wx');
-      fs.writeFileSync(fd, payload, 'utf8');
-      fs.closeSync(fd);
+      try { fs.writeFileSync(fd, payload, 'utf8'); } finally { fs.closeSync(fd); }
       return {
-        acquired: true, stale: false, holder: null, lockPath,
+        acquired: true, stale: Boolean(previousHolder), ...(previousHolder ? { previousHolder } : {}), holder: null, lockPath,
         release: () => releaseIfOurs(lockPath, instanceId),
       };
     } catch (err) {
+      // Windows 删除共享打开的文件时，wx 可能短暂返回 EPERM。只重试一次，保留真实权限错误。
+      if (fd === undefined && process.platform === 'win32' && err.code === 'EPERM' && retryOpen) {
+        retryOpen = false;
+        await new Promise((resolve) => setImmediate(resolve));
+        continue;
+      }
       if (err.code !== 'EEXIST') throw err;   // 目录不存在等真实错误照常抛
     }
 
     // 已有锁：验证持有者存活
     let holder = null;
     let unreadable = false;
-    try { holder = JSON.parse(await fsp.readFile(lockPath, 'utf8')); } catch { unreadable = true; }
+    let raw;
+    try {
+      raw = await fsp.readFile(lockPath, 'utf8');
+      holder = JSON.parse(raw);
+    } catch (err) {
+      if (err.code === 'ENOENT') continue;
+      unreadable = true;
+    }
 
     if (unreadable) {
       // 【半写竞态 + 暂停恢复，外审 P1】不可解析锁**一律 fail-closed，绝不自动删除**：
@@ -119,28 +133,42 @@ export async function acquireWriterLock(root, {
       if (allowShared) return { acquired: false, stale: false, holder, lockPath, release: () => {} };
       throw new WriterLockError(holder, root);
     }
-    // stale：持有者已死（kill(pid,0) 判死）。【保守档说明】Windows 拿不到他进程启动时刻，
-    // PID 复用场景无法和 processStartTime 比对——复用者会被当活锁卡住（安全方向：宁可卡住
-    // 人工删锁，也不误删活锁），processStartTime 字段落盘仅供审计与人工排查。
-    //
-    // 【stale 接管的原子交接，外审 P1】裸 rm 有接管竞态：B、C 同时读到旧锁判死，
-    // B rm 后抢到新锁，C 慢一步的 rm 删掉的是 **B 的新锁** → C 也抢到，两进程同时持锁。
-    // rename 是原子的"清理权声明"：并发接管者只有一个 rename 成功（输家 ENOENT，说明旧锁
-    // 已被领走，回循环重读重判）。且无论谁清了残留，**新锁的创建仍必须过 O_EXCL 这道唯一
-    // 闸**——清理后到建新锁之间的锁真空窗口里第三者进来抢，wx 也只有一个成功，输家按普通
-    // 活锁逻辑拒绝。任何交错下，同时持锁者至多一个。
-    const staleName = `${lockPath}.stale-${instanceId}`;
-    try {
-      await fsp.rename(lockPath, staleName);   // 原子：成功 = 我拿到了旧锁的清理权
-    } catch (err) {
-      // 【错误分类，外审 P2】只有 ENOENT 才是"别的接管者已领走旧锁"→ 重读重判；
-      // EACCES/EPERM/其他 I/O 错误不是接管竞态，照抛——否则会变成不报错不恢复的无限快转。
-      if (err?.code === 'ENOENT') continue;
-      throw err;
+    // 仅用 rename 无法保证慢一步的接管者移走的仍是旧锁。先以 wx 独占该旧记录
+    // 的接管权，然后在保护期内重新比对原始记录和 PID。后续占位仍必须走 wx。
+    // 接管进程意外退出只会留下针对这一份旧记录的凭据，不能影响之后的新持有者。
+    const tag = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 24);
+    const claimPath = lockPath + '.claim-' + tag;
+    let claim;
+    try { claim = fs.openSync(claimPath, 'wx'); } catch (err) {
+      if (process.platform === 'win32' && err.code === 'EPERM') {
+        // 清理旧接管记录恰好与本次打开交错。旧锁已变更时重新判断，不掩盖真实权限问题。
+        try {
+          if (fs.readFileSync(lockPath, 'utf8') !== raw) continue;
+        } catch (readErr) {
+          if (readErr.code === 'ENOENT') continue;
+          throw readErr;
+        }
+      }
+      if (err.code !== 'EEXIST') throw err;
+      if (allowShared) return { acquired: false, stale: false, holder, lockPath, release: () => {} };
+      const busy = new WriterLockError(holder, root);
+      busy.message = '单写者接管正在进行或上次接管意外中断。请先检查持有者和接管记录 ' + claimPath;
+      throw busy;
     }
-    fsp.rm(staleName, { force: true }).catch(() => {});   // 清已归我所有的残留；失败无害（已不在锁位）
-    const result = await acquireWriterLock(root, { instanceId, kernelVersion, processStart, allowShared });
-    return { ...result, stale: true, previousHolder: holder };
+    try {
+      try { fs.writeFileSync(claim, payload, 'utf8'); } finally { fs.closeSync(claim); }
+      let current;
+      try { current = fs.readFileSync(lockPath, 'utf8'); } catch (err) {
+        if (err.code === 'ENOENT') continue;
+        throw err;
+      }
+      if (current !== raw) continue;   // 已由另一位接管者更新，回到循环重新判断
+      if (holderAlive(holder)) throw new WriterLockError(holder, root);
+      fs.unlinkSync(lockPath);
+      previousHolder = holder;
+    } finally {
+      fs.unlinkSync(claimPath);
+    }
   }
 }
 
@@ -178,7 +206,7 @@ function validLockRecord(holder, rootId) {
 function holderAlive(holder) {
   if (!holder || typeof holder.pid !== 'number') return false;
   if (holder.pid === process.pid) return true;   // 自己（同进程重入）
-  try { process.kill(holder.pid, 0); return true; } catch (err) { return err.code === 'EPERM'; }
+  try { process.kill(holder.pid, 0); return true; } catch (err) { return err.code !== 'ESRCH'; }
 }
 
 /** 只删自己写的锁（instanceId 比对）；别人的锁绝不动手。

@@ -22,11 +22,18 @@ export function mineCooccurrenceLinks(db, { windowMs = 30 * 864e5, minCo = 3, pe
   const since = now - windowMs;
   const rows = db.prepare('SELECT entry_ids FROM retrieval_log WHERE created_at >= ?').all(since);
   const counts = new Map();   // 'a\u0000b'（a<b 保证有序）→ 共现次数
+  const exists = db.prepare('SELECT 1 FROM entries WHERE id = ?');
+  const live = new Map();
+  function present(id) {
+    if (!live.has(id)) live.set(id, Boolean(exists.get(id)));
+    return live.get(id);
+  }
   for (const r of rows) {
     let ids;
     try { ids = JSON.parse(r.entry_ids); } catch { continue; }
     if (!Array.isArray(ids)) continue;
-    const uniq = [...new Set(ids.filter((x) => typeof x === 'string'))];
+    // 排名变动不改变共现关系。历史检索日志里的已遗忘 ID 不得重新长出边（I3）。
+    const uniq = [...new Set(ids.filter((x) => typeof x === 'string' && present(x)))].sort();
     for (let i = 0; i < uniq.length; i++) {
       for (let j = i + 1; j < uniq.length; j++) {
         const key = `${uniq[i]}\u0000${uniq[j]}`;

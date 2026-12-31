@@ -55,11 +55,17 @@ export function serializeEntryBlock(e) {
   L.push(`  model_version: ${JSON.stringify(p.model_version ?? '')}`);
   L.push(`  extracted_at: ${iso(p.extracted_at)}`);
   L.push(`  source_content_hash: ${JSON.stringify(p.source_content_hash ?? '')}`);
+  if (p.confirm) L.push(`  confirm: ${JSON.stringify(p.confirm)}`);
 
   L.push(`signature: ${e.signature ? JSON.stringify(e.signature) : 'null'}`);
   L.push(`signature_key_id: ${e.signature_key_id ? JSON.stringify(e.signature_key_id) : 'null'}`);
 
   L.push('state:');
+  // 只从域默认值重算会把条目级 private 改回 normal。显式 false 也必须往返。
+  L.push(`  identity_scope: ${JSON.stringify(e.identity_scope ?? 'domain')}`);
+  L.push(`  shareable: ${e.shareable === true}`);
+  L.push(`  sensitivity: ${JSON.stringify(e.sensitivity ?? 'normal')}`);
+  L.push(`  archived_topic: ${e.archived_topic === true}`);
   L.push(`  persistence: ${round(e.persistence_at_decay)}`);
   L.push(`  persistence_init: ${round(e.persistence_init)}`);
   L.push(`  last_decay_at: ${iso(e.last_decay_at)}`);
@@ -70,6 +76,7 @@ export function serializeEntryBlock(e) {
   L.push(`  importance: ${round(e.importance ?? 0.5)}`);   // 【R-144】重要性轴进真相源（R-88：新字段必须进 md）
   L.push(`  trust_prior_logit: ${round(e.trust_prior_logit)}`);
   L.push(`  trust_posterior_logit: ${round(e.trust_posterior_logit)}`);
+  L.push(`  trust_updated_at: ${iso(e.trust_updated_at ?? e.recorded_at)}`);
   L.push(`  superseded_by: ${e.superseded_by ? JSON.stringify(e.superseded_by) : 'null'}`);
   L.push(`  supersedes: ${JSON.stringify(e.supersedes ?? [])}`);
 
@@ -138,7 +145,7 @@ function parseFlowMap(s) {
  * 但**这是重建路径**，缺 state 时必须在 audit 里留痕（见 rebuild.js）。
  */
 export function parseEntryBlock(block) {
-  const lines = block.split('\n');
+  const lines = block.split(/\r?\n/);
   const idMatch = /^## ([0-9A-HJKMNP-TV-Z]{26})/.exec(lines[0] ?? '');
   if (!idMatch) return null;
 
@@ -214,6 +221,7 @@ export function parseEntryBlock(block) {
     model_version: prov.model_version ?? '',
     extracted_at: ms(prov.extracted_at) ?? e.recorded_at ?? Date.now(),
     source_content_hash: prov.source_content_hash ?? '',
+    ...(prov.confirm != null ? { confirm: prov.confirm } : {}),
   };
   e.source_ref ??= { adapter_id: 'unknown', locator: 'unknown' };
 
@@ -229,15 +237,14 @@ export function parseEntryBlock(block) {
     ?? ((e.entry_type === 'boundary' || e.entry_type === 'skill') ? 1.0 : 0.5);
   e.trust_prior_logit = state.trust_prior_logit ?? 0;
   e.trust_posterior_logit = state.trust_posterior_logit ?? e.trust_prior_logit;
-  e.trust_updated_at = e.recorded_at ?? Date.now();
+  e.trust_updated_at = ms(state.trust_updated_at) ?? e.recorded_at ?? Date.now();
   e.superseded_by = state.superseded_by ?? null;
   e.supersedes = Array.isArray(state.supersedes) ? state.supersedes : [];
 
-  // 以下字段不在 Markdown 里，由调用方（重建 / 落库）补齐
-  e.identity_scope = 'domain';
-  e.shareable = false;
-  e.sensitivity = 'normal';
-  e.archived_topic = false;
+  // 老文件缺字段时留空，重建优先恢复同域同 ID 的旧行，缺少依据时不扩大共享范围。
+  for (const key of ['identity_scope', 'shareable', 'sensitivity', 'archived_topic']) {
+    if (Object.hasOwn(state, key)) e[key] = state[key];
+  }
   // 【R-95】情绪在 Markdown 里（老文件没有 → neutral），owner 缺省 user
   e.emotion ??= 'neutral';
   e.emotion_owner ??= 'user';
@@ -322,18 +329,47 @@ export async function readFileSafe(p) {
   }
 }
 
+// POSIX 上仅凭目录权限就能 rename 覆盖只读文件。先检查目标本身，
+// 只把确实不存在的路径当作新文件。不能用临时文件替换符号链接或目录。
+async function markdownTarget(p) {
+  let stat;
+  try { stat = await fs.lstat(p); } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  if (!stat.isFile() || (stat.mode & 0o222) === 0) {
+    throw Object.assign(new Error('EACCES: Markdown 目标只读或不是普通文件'), { code: 'EACCES', path: p });
+  }
+  await fs.access(p, fs.constants.W_OK);
+  return stat;
+}
+
 /** 原子替换：tmp → fsync → rename → fsync(dir)。rename 在同分区上是原子的。 */
 export async function writeFileAtomic(p, content) {
   await fs.mkdir(path.dirname(p), { recursive: true });
+  const prior = await markdownTarget(p);
   const tmp = `${p}.tmp.${process.pid}.${Math.random().toString(36).slice(2)}`;
-  const fh = await fs.open(tmp, 'w');
+  const fh = await fs.open(tmp, 'wx', 0o600);
   try {
-    await fh.writeFile(content, 'utf8');
-    await fh.sync();
-  } finally {
-    await fh.close();
+    try {
+      await fh.writeFile(content, 'utf8');
+      if (prior && process.platform !== 'win32') await fh.chmod(prior.mode & 0o777);
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    // 外部编辑器不受进程内的路径锁约束，提交前复核目标。
+    const current = await markdownTarget(p);
+    if (['dev', 'ino', 'mode', 'size', 'ctimeMs', 'mtimeMs'].some((key) => prior?.[key] !== current?.[key])) {
+      throw Object.assign(new Error('EBUSY: Markdown 目标在写入期间发生变化'), { code: 'EBUSY', path: p });
+    }
+    await fs.rename(tmp, p);
+  } catch (err) {
+    try { await fs.unlink(tmp); } catch (cleanup) {
+      if (cleanup.code !== 'ENOENT') err.cleanupError = cleanup;
+    }
+    throw err;
   }
-  await fs.rename(tmp, p);
   try {
     const dh = await fs.open(path.dirname(p), 'r');
     try { await dh.sync(); } finally { await dh.close(); }
@@ -347,7 +383,10 @@ export async function listMarkdownFiles(root) {
   for (const dir of ['domains', 'cold']) {
     const base = path.join(root, dir);
     let doms;
-    try { doms = await fs.readdir(base, { withFileTypes: true }); } catch { continue; }
+    try { doms = await fs.readdir(base, { withFileTypes: true }); } catch (err) {
+      if (err.code === 'ENOENT') continue;
+      throw err;
+    }
     for (const d of doms) {
       if (!d.isDirectory()) continue;
       const files = await fs.readdir(path.join(base, d.name));
@@ -357,5 +396,5 @@ export async function listMarkdownFiles(root) {
       }
     }
   }
-  return out;
+  return out.sort();
 }

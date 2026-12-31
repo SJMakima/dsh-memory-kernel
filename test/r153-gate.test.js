@@ -100,11 +100,17 @@ describe('R-153 静态断言：gate 是唯一强制点', () => {
     assert.doesNotMatch(kernelSrc, /retrieve\.admit\(e, viewerDomain/, 'context 不再自带一份准入实现');
   });
 
-  test('dsh 工具侧：memory_context 传宿主常量 SESSION（Agent 不可控）', async () => {
+  test('工具侧：memory_context 只取宿主会话，不能合并来源或接受模型自报身份', async () => {
     const libSrc = await fs.readFile(path.join(root, 'dsh', 'lib-index.js'), 'utf8');
-    // 【R-152】消费面切到分组 API 后，context 走 kernel.memory.context——身份来源语义不变
-    assert.match(libSrc, /kernel\.memory\.context\(args\.entry_id, \{ sessionId: SESSION \}\)/);
+    // 旧的常量 dsh:tool 不可由模型控制，却会把多个会话折叠为同一来源。
+    assert.match(libSrc, /const sid = agent\?\.session\?\.id;/);
+    assert.match(libSrc, /const sid = sessionOf\(exec\?\.agent\);/);
+    assert.match(libSrc, /const denied = gate\(sid\);/);
+    assert.match(libSrc, /return orig\(args, sid\);/);
+    assert.match(libSrc, /kernel\.memory\.context\(args\.entry_id, \{ sessionId: sid \}\)/);
+    assert.doesNotMatch(libSrc, /['"]dsh:tool['"]|args\??\.(?:sessionId|viewer|userId)\b/);
     const clientOk = await fs.readFile(path.join(root, 'src', 'index.js'), 'utf8');
-    assert.match(clientOk, /sessionId: ctx\.sessionId/, '通用适配器从宿主 ctx 取身份');
+    assert.match(clientOk, /if \(ctx\?\.sessionId\) return ctx\.sessionId;/);
+    assert.match(clientOk, /kernel\.memory\.context\(args\.entry_id, \{[^}]*sessionId: ctx\.sessionId,/);
   });
 });

@@ -169,7 +169,7 @@ export function buildDynamicSection(result, recentTurns = [], getDomain = null, 
   if (dh) lines.push(dh);
   lines.push('## 本轮检索结果');
   if (!result.entries.length) lines.push('- （本轮没有检索到相关记忆）');
-  const lines2 = resolveConflicts(result.entries);
+  const lines2 = resolveConflicts(result.entries, extras.attributeKey ?? attributeKey);
   let seq = 0;
   for (const [e, supersededBy] of lines2) {
     if (e.__foldNote) { lines.push(`- ${e.text}`); continue; }   // 折叠说明是纯文本行，不走条目渲染
@@ -312,14 +312,14 @@ function stamp(ts) {
  * 含"喝茶"），视为同一事实的自然语言形态一并折叠（轻量兜底，纯字符串包含）。
  * @returns {Array<[entry, Array<entry>]>} 保留条目 → 被其覆盖的旧条目列表
  */
-function resolveConflicts(entries) {
+function resolveConflicts(entries, normalizeAttribute) {
   const groups = new Map();   // "subject_key\u0000attribute" -> entries[]（按 observed_at 新→旧）
   for (const e of entries) {
     for (const t of e.triples ?? []) {
       // 【全量审查 M6】【冲突治理 §2.2 对称】分组键必须走 subjectKey/attributeKey 折叠
       // （与写入/词表/查表同款）——否则"喜好=咖啡"与"偏好=咖啡"不被识别为同一事实，
       // 同义 attribute 的冲突消解会漏报（R-86 成对纪律在组装层同样适用）。
-      const key = `${subjectKey(t.subject_key ?? t.subject)}\u0000${attributeKey(t.attribute_key ?? t.attribute)}`;
+      const key = `${subjectKey(t.subject_key ?? t.subject)}\u0000${normalizeAttribute(t.attribute_key ?? t.attribute)}`;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push({ e, t });
     }

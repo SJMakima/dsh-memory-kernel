@@ -9,10 +9,10 @@ import {
   GUIDE, trimToBudget, buildDynamicSection, stripHistoricalDynamic, injectDynamic,
 } from '../pure/assembly.js';
 import { rowToEntry } from './entry.js';
+import { lexiconFor } from './vocab.js';
 import { shapeEmotionSeries, EMOTION_ZH } from '../pure/emotion-shape.js';
 
-export function createAssembler({ db, cfg, audit, domains, emotions }) {
-  let cachedHash = null;
+export function createAssembler({ db, cfg, audit, domains, emotions, gate, security }) {
   let cachedText = null;
 
   const stableSortKey = (e, now = Date.now()) => {
@@ -22,22 +22,29 @@ export function createAssembler({ db, cfg, audit, domains, emotions }) {
     return lazyPersistence(e, cfg, now) * 0.7 + recency * 0.3;
   };
 
-  function listEntries(domainId, { type, scope } = {}) {
-    const where = ['cold = 0'];
+  function listEntries(domainId, request, { type, scope } = {}) {
+    const domain = domains.get(domainId);
+    if (!domain) return [];
+    const where = ['cold = 0', 'superseded_by IS NULL', 'archived_topic = 0'];
     const params = [];
     if (type) { where.push('entry_type = ?'); params.push(type); }
     if (scope) { where.push('identity_scope = ?'); params.push(scope); }
-    if (domainId && scope !== 'shared_core') { where.push('domain_id = ?'); params.push(domainId); }
+    if (scope !== 'shared_core' || cfg.retrieve.allDomains?.enabled === false) {
+      where.push('domain_id = ?'); params.push(domainId);
+    }
     const rows = db.prepare(`SELECT * FROM entries WHERE ${where.join(' AND ')}`).all(...params);
-    return rows.map(rowToEntry).sort((a, b) => stableSortKey(b) - stableSortKey(a));
+    return rows.map(rowToEntry).filter((e) => domains.get(e.domain_id)
+      && gate.scopeAllowed(e, domain) && gate.pairVisible(e, request)
+      && security.verifyEntrySignature(e, (id) => domains.get(id)))
+      .sort((a, b) => stableSortKey(b) - stableSortKey(a) || a.id.localeCompare(b.id));
   }
 
-  function buildStableSection(domainId) {
+  function buildStableSection(domainId, request = {}) {
     const sections = [
-      { key: 'boundary', title: '## 身份与边界（本域）', list: listEntries(domainId, { type: 'boundary' }) },
-      { key: 'skill', title: '## 本域技能', list: listEntries(domainId, { type: 'skill' }) },
+      { key: 'boundary', title: '## 身份与边界（本域）', list: listEntries(domainId, request, { type: 'boundary' }) },
+      { key: 'skill', title: '## 本域技能', list: listEntries(domainId, request, { type: 'skill' }) },
       // 只对跨域共享做数量截断（sharedMax 宁小勿大，避免把预算逼到临界点）
-      { key: 'shared', title: '## 跨域共享身份', list: listEntries(domainId, { scope: 'shared_core' }).slice(0, cfg.assemble.sharedMax) },
+      { key: 'shared', title: '## 跨域共享身份', list: listEntries(domainId, request, { scope: 'shared_core' }).slice(0, cfg.assemble.sharedMax) },
     ];
     return trimToBudget(sections, cfg.assemble.tokenBudget.stable, ['shared', 'skill'], (o) => {
       audit.budgetOverflow(o);   // 超预算不是异常，是可被 grep 到的运维信号
@@ -58,7 +65,7 @@ export function createAssembler({ db, cfg, audit, domains, emotions }) {
       rows = db.prepare(`
         SELECT emotion, COUNT(*) AS count FROM entries
         WHERE domain_id = ? AND emotion != 'neutral' AND emotion_owner = 'user'
-          AND cold = 0 AND superseded_by IS NULL AND observed_at >= ?
+          AND cold = 0 AND superseded_by IS NULL AND archived_topic = 0 AND sensitivity = 'normal' AND observed_at >= ?
         GROUP BY emotion ORDER BY count DESC, emotion LIMIT 3
       `).all(domainId, since);
     } catch { return null; }   // 老库还没跑 ensureColumns 时不让组装整条失败
@@ -110,6 +117,7 @@ export function createAssembler({ db, cfg, audit, domains, emotions }) {
   function dynamicFor(result, recentTurns) {
     const domainId = result.domain?.id;
     return buildDynamicSection({ ...result, domain: result.domain }, recentTurns, (id) => domains.get(id), {
+      attributeKey: lexiconFor(cfg).attributeKey,
       emotionStats: emotionStats(domainId),
       emotionCurve: emotionCurve(domainId, Date.now()),
       transcripts: result.transcripts ?? [],
@@ -124,12 +132,11 @@ export function createAssembler({ db, cfg, audit, domains, emotions }) {
    * 输入：sessionId + 消息数组（最后一条是当前 user 消息）+ 检索结果
    * 输出：{ system, messages } —— 历史动态段已剥离，当前消息已注入本轮动态段
    */
-  function assemble({ sessionId, messages, result, recentTurns = [] }) {
+  function assemble({ sessionId, viewer, messages, result, recentTurns = [] }) {
     const domain = domains.routeDomain(sessionId);
-    const stable = buildStableSection(domain?.id);
+    const stable = buildStableSection(domain?.id, { sessionId, viewer });
     const hash = fnv1a(stable);
-    if (hash !== cachedHash) {
-      cachedHash = hash;
+    if (stable !== cachedText) {
       cachedText = stable;
       audit.assemble({ event: 'stable-rebuild', domainId: domain?.id, hash, bytes: stable.length });
     }
@@ -146,16 +153,14 @@ export function createAssembler({ db, cfg, audit, domains, emotions }) {
   }
 
   /** 只取 system prompt（自包含短路时用：不注入动态段，但稳定段照旧）。 */
-  function systemPrompt(domainId) {
-    const stable = buildStableSection(domainId);
-    cachedHash = fnv1a(stable);
+  function systemPrompt(domainId, request) {
+    const stable = buildStableSection(domainId, request);
     cachedText = stable;
     return [GUIDE, stable].filter(Boolean).join('\n\n');
   }
 
   /** 压缩事件：强制下外审重建稳定段 + 动态段。 */
   function invalidate() {
-    cachedHash = null;
     cachedText = null;
   }
 

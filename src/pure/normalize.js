@@ -12,72 +12,82 @@ export const collapseWs = (s) => String(s ?? '').trim().replace(/\s+/g, ' ');
 
 export const subjectKey = (s) => collapseWs(String(s ?? '').toLowerCase());
 
-// ── 【冲突治理 §2.2】attribute 同义折叠表 ──────────────────────────
-// cfg.write.attributeAliases（别名 → 规范名）经 setAttributeAliases 安装后，
-// attributeKey 自动把别名折叠到规范名——写入/词表/查表全部走这一个入口，
-// 查询侧用 expandAttributeAliases 对 query 做对称替换（R-86 成对纪律不变）。
-let attributeAliasMap = new Map();      // 折叠别名 → 规范名（折叠）
-let attributeAliasTexts = [];           // 原始别名文本（查询替换用，保留原大小写）
+/** 每个内核持有独立词典，热更新不会改动其他资料目录的匹配规则。 */
+export function createLexicon({ attributeAliases, synonymGroups } = {}) {
+  // ── 【冲突治理 §2.2】attribute 同义折叠表 ──────────────────────────
+  // cfg.write.attributeAliases（别名 → 规范名）经 setAttributeAliases 安装后，
+  // attributeKey 自动把别名折叠到规范名——写入/词表/查表全部走这一个入口，
+  // 查询侧用 expandAttributeAliases 对 query 做对称替换（R-86 成对纪律不变）。
+  let attributeAliasMap = new Map();      // 折叠别名 → 规范名（折叠）
+  let attributeAliasTexts = [];           // 原始别名文本（查询替换用，保留原大小写）
 
-export function setAttributeAliases(aliases) {
-  const map = new Map();
-  const texts = [];
-  for (const [alias, canonical] of Object.entries(aliases ?? {})) {
-    const ak = collapseWs(String(alias ?? '')).toLowerCase();
-    const ck = collapseWs(String(canonical ?? '')).toLowerCase();
-    if (!ak || !ck || ak === ck) continue;
-    map.set(ak, ck);
-    texts.push(String(alias ?? '').trim());
-  }
-  attributeAliasMap = map;
-  attributeAliasTexts = texts.sort((a, b) => b.length - a.length);   // 长别名先替换
-}
-
-export const attributeKey = (a) => {
-  const k = collapseWs(String(a ?? '').toLowerCase());
-  return attributeAliasMap.get(k) ?? k;
-};
-
-// ── 【检索增强】查询同义词典 ──────────────────────────────
-// cfg.retrieve.synonymGroups（同义组数组，组内词互为变体）经 setSynonymGroups 安装后，
-// ftsSearch 把 query 命中的组内其他词也并入 FTS 匹配（OR），弥补字面检索的变体盲区。
-// 与 attributeAliases 的区别：那个折叠【字段值】，这个扩展【查询词】。
-let synonymGroupMap = new Map();   // 词（lower） -> 同义组全词列表（含自身）
-
-export function setSynonymGroups(groups) {
-  const map = new Map();
-  for (const group of Array.isArray(groups) ? groups : []) {
-    const words = (Array.isArray(group) ? group : []).map((w) => collapseWs(String(w ?? '')).toLowerCase()).filter(Boolean);
-    if (words.length < 2) continue;
-    for (const w of words) map.set(w, words);
-  }
-  synonymGroupMap = map;
-}
-
-/** query 中出现组内任一词 → 返回组内其他词（空格分隔；FTS 侧以 *"词"* 前缀查询匹配索引）。 */
-export function synonymExtrasFor(query) {
-  const q = String(query ?? '');
-  if (!q) return '';
-  const qLower = q.toLowerCase();
-  const extras = new Set();
-  for (const [word, group] of synonymGroupMap) {
-    if (!qLower.includes(word)) continue;
-    for (const w of group) {
-      if (w !== word && !qLower.includes(w)) extras.add(w);
+  function setAttributeAliases(aliases) {
+    const map = new Map();
+    const texts = [];
+    for (const [alias, canonical] of Object.entries(aliases ?? {})) {
+      const ak = collapseWs(String(alias ?? '')).toLowerCase();
+      const ck = collapseWs(String(canonical ?? '')).toLowerCase();
+      if (!ak || !ck || ak === ck) continue;
+      map.set(ak, ck);
+      texts.push(String(alias ?? '').trim());
     }
+    attributeAliasMap = map;
+    attributeAliasTexts = texts.sort((a, b) => b.length - a.length);   // 长别名先替换
   }
-  return [...extras].join(' ');
+
+  const attributeKey = (a) => {
+    const k = collapseWs(String(a ?? '').toLowerCase());
+    return attributeAliasMap.get(k) ?? k;
+  };
+
+  // ── 【检索增强】查询同义词典 ──────────────────────────────
+  // cfg.retrieve.synonymGroups（同义组数组，组内词互为变体）经 setSynonymGroups 安装后，
+  // ftsSearch 把 query 命中的组内其他词也并入 FTS 匹配（OR），弥补字面检索的变体盲区。
+  // 与 attributeAliases 的区别：那个折叠【字段值】，这个扩展【查询词】。
+  let synonymGroupMap = new Map();   // 词（lower） -> 同义组全词列表（含自身）
+
+  function setSynonymGroups(groups) {
+    const map = new Map();
+    for (const group of Array.isArray(groups) ? groups : []) {
+      const words = (Array.isArray(group) ? group : []).map((w) => collapseWs(String(w ?? '')).toLowerCase()).filter(Boolean);
+      if (words.length < 2) continue;
+      for (const w of words) map.set(w, words);
+    }
+    synonymGroupMap = map;
+  }
+
+  /** query 中出现组内任一词 → 返回组内其他词（空格分隔；FTS 侧以 *"词"* 前缀查询匹配索引）。 */
+  function synonymExtrasFor(query) {
+    const q = String(query ?? '');
+    if (!q) return '';
+    const qLower = q.toLowerCase();
+    const extras = new Set();
+    for (const [word, group] of synonymGroupMap) {
+      if (!qLower.includes(word)) continue;
+      for (const w of group) {
+        if (w !== word && !qLower.includes(w)) extras.add(w);
+      }
+    }
+    return [...extras].join(' ');
+  }
+
+  /** 查询侧对称（§2.2）：query 里的别名替换成规范名，再做词表匹配。 */
+  function expandAttributeAliases(query) {
+    let out = String(query ?? '');
+    for (const alias of attributeAliasTexts) {
+      const canonical = attributeAliasMap.get(alias.toLowerCase());
+      if (canonical && out.includes(alias)) out = out.split(alias).join(canonical);
+    }
+    return out;
+  }
+
+  setAttributeAliases(attributeAliases);
+  setSynonymGroups(synonymGroups);
+  return { attributeKey, expandAttributeAliases, setAttributeAliases, setSynonymGroups, synonymExtrasFor };
 }
 
-/** 查询侧对称（§2.2）：query 里的别名替换成规范名，再做词表匹配。 */
-export function expandAttributeAliases(query) {
-  let out = String(query ?? '');
-  for (const alias of attributeAliasTexts) {
-    const canonical = attributeAliasMap.get(alias.toLowerCase());
-    if (canonical && out.includes(alias)) out = out.split(alias).join(canonical);
-  }
-  return out;
-}
+// 保留独立纯函数调用方的原有导出。内核使用各自的实例。
+export const { attributeKey, expandAttributeAliases, setAttributeAliases, setSynonymGroups, synonymExtrasFor } = createLexicon();
 
 export const normalizeValue = (v) => String(v ?? '').trim();
 

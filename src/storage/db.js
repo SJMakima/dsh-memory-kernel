@@ -310,10 +310,20 @@ CREATE VIRTUAL TABLE IF NOT EXISTS diary_fts USING fts5(
 );
 `;
 
-export function openDatabase({ dbPath, modelId, dim, enableVec = true, busyTimeoutMs = 5000 }) {
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const db = new Database(dbPath);
-  db.pragma('journal_mode = WAL');
+export function openDatabase({ dbPath, readonly = false, ...options }) {
+  if (!readonly) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new Database(dbPath, { readonly, fileMustExist: readonly });
+  try {
+    return configureDatabase(db, options);
+  } catch (err) {
+    // 调用者尚未收到 close 回调，配置期失败必须在这里回收。
+    try { db.close(); } catch { /* 保留原错误 */ }
+    throw err;
+  }
+}
+
+function configureDatabase(db, { modelId, dim, enableVec = true, busyTimeoutMs = 5000 }) {
+  if (!db.readonly) db.pragma('journal_mode = WAL');
   db.pragma(`busy_timeout = ${busyTimeoutMs}`);
   db.pragma('synchronous = NORMAL');
   db.pragma('foreign_keys = ON');
@@ -330,12 +340,15 @@ export function openDatabase({ dbPath, modelId, dim, enableVec = true, busyTimeo
     }
   }
 
-  db.exec(SCHEMA);
-  ensureColumns(db);
+  if (!db.readonly) {
+    db.exec(SCHEMA);
+    ensureColumns(db);
+  }
 
   const meta = db.prepare('SELECT model_id, dim FROM model_meta WHERE id = 1').get();
   let dimMismatch = false;
   if (!meta) {
+    if (db.readonly) throw new Error('只读旁路：写者尚未初始化 model_meta');
     db.prepare('INSERT INTO model_meta(id, model_id, dim, created_at) VALUES (1, ?, ?, ?)')
       .run(modelId, dim, Date.now());
   } else if (meta.dim !== dim) {
@@ -350,7 +363,11 @@ export function openDatabase({ dbPath, modelId, dim, enableVec = true, busyTimeo
       "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'entries_vec'",
     ).get();
     hasRescoreTable = Boolean(existing?.sql && hasRescoreClause(existing.sql));
-    try {
+    if (db.readonly) {
+      // 旁路绝不换表、建表或以不同维度使用写者的向量。
+      canPartition = !!existing && !dimMismatch;
+      if (!canPartition) vecVersion = null;
+    } else try {
       if (!existing) {
         // distance_metric=cosine：`ScoredHit.score = 1 - distance` 才是余弦相似度（§13.2）
         db.exec(vecTableDdl(dim));

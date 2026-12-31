@@ -12,10 +12,10 @@ import { lazyPersistence, shouldColdArchive } from '../pure/lifecycle.js';
 import { sigmoid } from '../pure/normalize.js';
 import { tokenizeBigram } from '../pure/tokenize.js';
 import { loadEntries } from './entry.js';
-import { getVocab, matchTripleTerms } from './vocab.js';
-import { expandAttributeAliases, synonymExtrasFor } from '../pure/normalize.js';
+import { getVocab, matchTripleTerms, lexiconFor } from './vocab.js';
 
 export function createRetriever({ db, cfg, vec, files, audit, security, domains, write, reranker, transcript, inner, diary, gate }) {
+  const { expandAttributeAliases, synonymExtrasFor } = lexiconFor(cfg);
   const getDomain = (id) => domains.get(id);
   const now = () => Date.now();
 
@@ -183,8 +183,7 @@ export function createRetriever({ db, cfg, vec, files, audit, security, domains,
       return e.domain_id === domain.id ? null : 'domain-scope';
     }
     if (!e.shareable || e.sensitivity !== 'normal') return 'sensitivity';
-    if (e.domain_id === domain.id) return null;
-    return (cfg.domainAllowlist[domain.id] ?? []).includes(e.domain_id) ? null : 'domain-allowlist';
+    return gate.scopeAllowed(e, domains.routeDomain(req.sessionId) ?? domain) ? null : 'domain-allowlist';
   }
 
   function admit(e, domain, req) {
@@ -264,15 +263,32 @@ export function createRetriever({ db, cfg, vec, files, audit, security, domains,
 
   async function retrieve(req) {
     const t0 = now();
-    // `req.domainId` 是显式指定（跨域合并时用）；否则按 session 路由。
-    const domain = (req.domainId && domains.get(req.domainId)) ?? domains.routeDomain(req.sessionId);
+    const domain = domains.routeDomain(req.sessionId);
     if (!domain) return emptyResult(t0, req);
 
     // 【R-109】全域检索：一次问遍所有域，结果按名次融合、每条自带 domain_id 出身处。
     // 单域部署下 targets 为空，等价于本域检索（所以默认开启是安全的）。
-    const wantAll = req.allDomains ?? (cfg.retrieve.allDomains?.enabled !== false);
-    if (wantAll) return retrieveAcrossDomains(req, domain, t0);
+    const wantAll = cfg.retrieve.allDomains?.enabled !== false && req.allDomains !== false;
+    const result = wantAll
+      ? await retrieveAcrossDomains(req, domain, t0)
+      : await retrieveOne(req, domain, t0);
 
+    // R-80 / R-109：只有最终呈现的 top-k 才算激活。同一个 requestId 只落一次，供反馈和共现挖掘。
+    if (!db.readonly) {
+      const ids = result.entries.map((e) => e.id);
+      db.transaction(() => {
+        write.recordActivations(ids, 'retrieval', t0);
+        if (cfg.trust.verifiedEnabled) {
+          db.prepare('INSERT OR REPLACE INTO retrieval_log(request_id, domain_id, entry_ids, created_at) VALUES (?, ?, ?, ?)')
+            .run(req.requestId, domain.id, JSON.stringify(ids), t0);
+        }
+      })();
+    }
+    void audit.write?.('retrieval-trace', result.trace);
+    return result;
+  }
+
+  async function retrieveOne(req, domain, t0, primary = true) {
     const intent = req.intent ?? classifyIntent(req.query, getVocab(db, domain.id));
     const plan = PLANS[intent];
     // top_k 是调用方的显式覆盖（工具入参）；仍设 50 的硬上限，避免一个参数把回读范围撑爆
@@ -459,7 +475,7 @@ export function createRetriever({ db, cfg, vec, files, audit, security, domains,
     // "歌词"二字，FTS 永远捞不到——向量路就是给这种"意思相近、词面不同"补的。
     // 两路打分量纲不同（bm25 为负、cos 相似 0~1），直接比大小没有意义，用名次融合。
     let transcripts = [];
-    if (transcript) {
+    if (primary && transcript) {
       try {
         const k2 = (cfg.transcript?.searchTopK ?? 3) * 2;
         const [fts, vecHits] = await Promise.all([
@@ -497,7 +513,7 @@ export function createRetriever({ db, cfg, vec, files, audit, security, domains,
     let dayArchive = null;
     let diaryHits = [];
     const emotionInjectable = cfg.emotion?.enabled !== false;   // 【R-142 评审#3】开关只控注入
-    if (diary?.enabled?.() ?? true) {
+    if (primary && (diary?.enabled?.() ?? true)) {
       try {
         const day = detectDayRange(req.query, t0);
         if (day && day.end <= now() + 864e5) {   // 未来日期（解析错位）不响应
@@ -531,16 +547,7 @@ export function createRetriever({ db, cfg, vec, files, audit, security, domains,
       } catch { /* 日记/档案查询失败不阻塞主检索 */ }
     }
 
-    // 7. 命中回报：只记事件，不动 trust / persistence
-    write.recordActivations(top.map((t) => t.e.id), 'retrieval', t0);    // 【R-80】retrieval_log 的唯一消费方是 applyVerified；P1 verifiedEnabled=false 时不写
-    if (cfg.trust.verifiedEnabled) {
-      db.prepare('INSERT OR REPLACE INTO retrieval_log(request_id, domain_id, entry_ids, created_at) VALUES (?, ?, ?, ?)')
-        .run(req.requestId, domain.id, JSON.stringify(top.map((t) => t.e.id)), t0);
-    }
-
-    // 【R-157.4】trace 收口：随 audit 落 `retrieval-trace` 通道 + 挂在返回值上（eval 下钻直接读）
     const traceRow = trace.done({ skipVec, elapsedMs: now() - t0, top });
-    void audit.write?.('retrieval-trace', traceRow);
 
     return {
       domain,
@@ -573,12 +580,12 @@ export function createRetriever({ db, cfg, vec, files, audit, security, domains,
    */
   async function retrieveAcrossDomains(req, primary, t0) {
     const targets = domains.list().filter((d) => d.id !== primary.id);
-    if (!targets.length) return retrieve({ ...req, allDomains: false });
+    if (!targets.length) return retrieveOne(req, primary, t0);
 
-    const parts = [await retrieve({ ...req, allDomains: false })];
+    const parts = [await retrieveOne(req, primary, t0)];
     for (const d of targets) {
       try {
-        parts.push(await retrieve({ ...req, allDomains: false, domainId: d.id }));
+        parts.push(await retrieveOne(req, d, now(), false));
       } catch (err) {
         await audit.write('cross-domain-failed', { domainId: d.id, error: String(err?.message ?? err) });
       }
@@ -596,6 +603,13 @@ export function createRetriever({ db, cfg, vec, files, audit, security, domains,
     const ordered = [...fused.values()].sort((a, b) => b.score - a.score || (a.e.id < b.e.id ? -1 : 1));
     const k = Math.max(1, Math.min(req.topK ?? cfg.retrieve.defaultTopK, 50));
     const top = ordered.slice(0, k);
+    const ranks = new Map(top.map(({ e }, i) => [e.id, i + 1]));
+    const candidates = parts.flatMap((p) => p.trace.candidates.map(({ finalRank, ...c }) => ({
+      ...c, domainId: p.domain.id, ...(finalRank && ranks.has(c.entryId) ? { finalRank: ranks.get(c.entryId) } : {}),
+    }))).sort((a, b) => (a.finalRank ?? Infinity) - (b.finalRank ?? Infinity)).slice(0, 200);
+    const rejected = candidates.filter((c) => c.admission && c.admission !== 'admitted')
+      .map((c) => ({ entryId: c.entryId, reason: c.admission }));
+    const elapsedMs = now() - t0;
 
     // 原话不跨域合并（R-110）：只保留发起方本域那一路，隐私边界不因全域检索而放宽。
     return {
@@ -603,7 +617,11 @@ export function createRetriever({ db, cfg, vec, files, audit, security, domains,
       entries: top.map((x) => x.e),
       contexts: top.map((x) => x.ctx),
       domains: parts.map((r) => r.domain?.id).filter(Boolean),
-      elapsedMs: now() - t0,
+      elapsedMs,
+      trace: {
+        ...parts[0].trace, candidates, rejected, elapsedMs,
+        admittedCount: candidates.filter((c) => c.admission === 'admitted').length, rejectedCount: rejected.length,
+      },
     };
   }
 

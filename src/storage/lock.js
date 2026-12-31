@@ -8,10 +8,10 @@ const locks = new Map();
 export function withFileLock(key, fn) {
   const prev = locks.get(key) ?? Promise.resolve();
   const next = prev.then(fn, fn);
-  // 存"永不 reject"的那条链：一次失败不能污染后续所有排队者。
-  // 不做 map 回收 —— key 是文件路径，数量随"域数 × 天数"增长，量级很小；
-  // 反过来"以为自己回收了、其实删掉了别人的锁"是真正的并发漏洞。
-  locks.set(key, next.catch(() => {}));
+  // 只有仍排在队尾的任务可以回收自己的键，避免误删后续排队者的锁。
+  const release = () => { if (locks.get(key) === tail) locks.delete(key); };
+  const tail = next.then(release, release);
+  locks.set(key, tail);
   return next;
 }
 

@@ -22,8 +22,10 @@
  */
 import { EMOTION_ZH } from '../pure/emotion-shape.js';
 import path from 'node:path';
-import { readdir } from 'node:fs/promises';
-import { writeFileAtomic, readFileSafe } from '../storage/md.js';
+import { readFile, readdir } from 'node:fs/promises';
+import { dbTx } from '../storage/db.js';
+import { validateDomainId } from '../pure/normalize.js';
+import { writeFileAtomic } from '../storage/md.js';
 import { tokenizeBigram } from '../pure/tokenize.js';
 
 /** 本地时区 YYYY-MM-DD。 */
@@ -74,6 +76,7 @@ export function createDiary({ db, cfg, domains, inner, transcript, llm, audit, r
     const entries = db.prepare(`
       SELECT id, text, topic_tags, emotion, emotion_owner, entry_type FROM entries
       WHERE domain_id = ? AND observed_at >= ? AND observed_at < ? AND superseded_by IS NULL
+        AND cold = 0 AND archived_topic = 0 AND sensitivity = 'normal'
       ORDER BY observed_at
     `).all(domainId, start, end);
     const sessions = [...new Set(msgs.map((m) => m.session_id).filter(Boolean))];
@@ -188,7 +191,7 @@ export function createDiary({ db, cfg, domains, inner, transcript, llm, audit, r
       if (!j) {
         // 【盲点修复】解析失败不是"没报错"——maxTokens 截断就是这么进来的，
         // 不落痕就永远归因不了为什么日记总退模板
-        void audit?.write?.('diary', { event: 'llm-unparseable', domainId, date: dateStr, outputHead: String(out ?? '').slice(0, 400) }).catch?.(() => {});
+        void audit?.write?.('diary', { event: 'llm-unparseable', domainId, date: dateStr, outputChars: String(out ?? '').length }).catch?.(() => {});
         return null;
       }
       const firstHand = data.notes.length
@@ -214,13 +217,29 @@ export function createDiary({ db, cfg, domains, inner, transcript, llm, audit, r
         '## 原话摘录', quotes || '（无）',
       ].join('\n');
     } catch (err) {
-      void audit?.write?.('diary', { event: 'llm-failed', domainId, date: dateStr, error: String(err?.message ?? err).slice(0, 200) }).catch?.(() => {});
+      void audit?.write?.('diary', { event: 'llm-failed', domainId, date: dateStr, error: err?.name ?? 'Error' }).catch?.(() => {});
       return null;   // 落模板，不阻断
     }
   }
 
   /* ── 落盘 ── */
-  function persist(domainId, dateStr, content, generatedBy, nowMs) {
+  // 仅在同步事务中调用，正文行和 FTS 必须一并成功。旧向量不能用于新正文。
+  function indexDiary({ domainId, date, file, generatedBy, content, mtime }) {
+    const { id } = db.prepare(`
+      INSERT INTO diary(domain_id, date, path, generated_by, content, mtime)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(domain_id, date) DO UPDATE SET path = excluded.path,
+        generated_by = excluded.generated_by, content = excluded.content,
+        mtime = excluded.mtime, embedding = NULL
+      RETURNING id
+    `).get(domainId, date, file, generatedBy, content, mtime);
+    db.prepare('DELETE FROM diary_fts WHERE diary_id = ?').run(id);
+    db.prepare('INSERT INTO diary_fts(tokens, diary_id, domain_id) VALUES (?, ?, ?)')
+      .run(tokenizeBigram(content), id, domainId);
+    return id;
+  }
+
+  async function persist(domainId, dateStr, content, generatedBy, nowMs) {
     const p = diaryPath(domainId, dateStr);
     const md = [
       '---',
@@ -236,22 +255,10 @@ export function createDiary({ db, cfg, domains, inner, transcript, llm, audit, r
       '',
     ].join('\n');
     // 同步原子写（内容小、必须先于 SQLite 落地）：md 先落是 R-40 硬序
-    return writeFileAtomic(p, md).then(async () => {
-      db.prepare(`
-        INSERT INTO diary(domain_id, date, path, generated_by, content, mtime)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(domain_id, date) DO UPDATE SET
-          path = excluded.path, generated_by = excluded.generated_by,
-          content = excluded.content, mtime = excluded.mtime
-      `).run(domainId, dateStr, p, generatedBy, content, nowMs);
-      // FTS 全量重挂该篇：幂等（先删后插），词表随内容更新
-      const id = db.prepare('SELECT id FROM diary WHERE domain_id = ? AND date = ?').get(domainId, dateStr).id;
-      db.prepare('DELETE FROM diary_fts WHERE diary_id = ?').run(id);
-      db.prepare('INSERT INTO diary_fts(tokens, diary_id, domain_id) VALUES (?, ?, ?)')
-        .run(tokenizeBigram(content), id, domainId);
-      await backfillEmbedding(id, content);
-      return { path: p, generatedBy };
-    });
+    await writeFileAtomic(p, md);
+    const id = dbTx(db, () => indexDiary({ domainId, date: dateStr, file: p, generatedBy, content, mtime: nowMs }));
+    await backfillEmbedding(id, content);
+    return { path: p, generatedBy };
   }
 
   /**
@@ -265,7 +272,9 @@ export function createDiary({ db, cfg, domains, inner, transcript, llm, audit, r
     if (existed) return { written: false, reason: 'exists' };
 
     const start = new Date(`${date}T00:00:00`).getTime();
-    const end = start + 864e5;
+    if (!Number.isFinite(start) || localDate(start) !== date) return { written: false, reason: 'invalid-date' };
+    const nextDay = new Date(start);
+    const end = nextDay.setDate(nextDay.getDate() + 1);
     const data = collect(domainId, start, end);
     if (!data.msgs.length && !data.entries.length && !data.notes.length) {
       return { written: false, reason: 'empty-day' };   // 完全没活动不写空日记
@@ -350,37 +359,40 @@ export function createDiary({ db, cfg, domains, inner, transcript, llm, audit, r
    * 与 entries 的 rebuild 同型：md 是裁决者，表可以随时清掉重来。
    */
   async function rebuildFromMd(domainId) {
+    validateDomainId(domainId);
     const dir = diaryDir(domainId);
-    let files = [];
-    try { files = await readdir(dir); } catch { return 0; }   // 无日记目录 = 0 篇，不是错误
-    const rows = files.filter((f) => /^\d{4}-\d{2}-\d{2}\.md$/.test(f));
-    db.prepare('DELETE FROM diary WHERE domain_id = ?').run(domainId);
-    db.prepare('DELETE FROM diary_fts WHERE diary_id NOT IN (SELECT id FROM diary)').run();
-    const embedJobs = [];
-    let n = 0;
-    for (const f of rows) {
-      const date = f.replace(/\.md$/, '');
-      const md = await readFileSafe(path.join(dir, f));
-      if (!md) continue;
-      const fm = md.match(/^---\n([\s\S]*?)\n---/);
-      const generatedBy = fm?.[1]?.match(/generated_by:\s*(\S+)/)?.[1] ?? 'template';
-      // 正文 = 去掉 frontmatter 与一级标题
-      const content = md.replace(/^---[\s\S]*?---\n/, '').replace(/^#[^\n]*\n/, '').trim();
-      if (!content) continue;
-      db.prepare(`
-        INSERT INTO diary(domain_id, date, path, generated_by, content, mtime)
-        VALUES (?, ?, ?, ?, ?, 0)
-        ON CONFLICT(domain_id, date) DO UPDATE SET content = excluded.content, generated_by = excluded.generated_by
-      `).run(domainId, date, path.join(dir, f), generatedBy, content);
-      const id = db.prepare('SELECT id FROM diary WHERE domain_id = ? AND date = ?').get(domainId, date).id;
-      db.prepare('DELETE FROM diary_fts WHERE diary_id = ?').run(id);
-      db.prepare('INSERT INTO diary_fts(tokens, diary_id, domain_id) VALUES (?, ?, ?)')
-        .run(tokenizeBigram(content), id, domainId);
-      embedJobs.push(backfillEmbedding(id, content));   // 聚合后统一等：rebuild 返回前向量必须落库
-      n++;
+    let files;
+    try { files = await readdir(dir); } catch (err) {
+      if (err.code === 'ENOENT') return 0;
+      throw err;
     }
-    await Promise.all(embedJobs);
-    return n;
+    const rows = [];
+    for (const f of files.filter((f) => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort()) {
+      const file = path.join(dir, f);
+      const date = f.slice(0, -3);
+      const md = (await readFile(file, 'utf8')).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+      const fm = md.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
+      if (md.startsWith('---\n') && !fm) throw new Error('日记元数据不完整 ' + date);
+      const field = (key) => fm?.[1]?.split('\n').find((l) => l.startsWith(key + ':'))?.slice(key.length + 1).trim();
+      if ((field('domain') && field('domain') !== domainId) || (field('date') && field('date') !== date)) {
+        throw new Error('日记与路径不匹配 ' + date);
+      }
+      const content = md.slice(fm?.[0].length ?? 0).trimStart().replace(/^#[ \t]+[^\n]*(?:\n|$)/, '').trim();
+      if (!content) throw new Error('日记正文为空 ' + date);
+      rows.push({ domainId, date, file, generatedBy: field('generated_by') || 'template', content, mtime: 0 });
+    }
+
+    // 所有文件可读后才替换该域。中途读错或写表失败保留该域的完整旧索引。
+    const ids = dbTx(db, () => {
+      db.prepare('DELETE FROM diary_fts WHERE domain_id = ?').run(domainId);
+      db.prepare('DELETE FROM diary WHERE domain_id = ?').run(domainId);
+      return rows.map(indexDiary);
+    });
+    // 限制后台嵌入并发，避免长年日记一次占满宿主模型队列。
+    for (let i = 0; i < rows.length; i += 8) {
+      await Promise.all(rows.slice(i, i + 8).map((row, j) => backfillEmbedding(ids[i + j], row.content)));
+    }
+    return rows.length;
   }
 
   function stats() {

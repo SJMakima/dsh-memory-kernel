@@ -10,6 +10,32 @@
 import { logit, newUlid, normalizeValue } from '../pure/normalize.js';
 
 const MAX_TEXT_CHARS = 200;   // ADR-24：写入端约束，注入端不截断
+const SENSITIVITIES = new Set(['normal', 'private', 'shared', 'sensitive', 'restricted']);
+
+/** 首写和重建共用格式检查，避免当前能写、下次无法重建。错误不带正文。 */
+export function entryFormatIssue(e) {
+  if (![e.observed_at, e.recorded_at, e.last_decay_at, e.trust_updated_at]
+    .every((v) => Number.isFinite(v) && Number.isFinite(new Date(v).getTime()))) {
+    return '时间字段无效';
+  }
+  const adapter = e.source_ref?.adapter_id;
+  if (typeof adapter !== 'string' || !adapter.trim() || /[\r\n]| \/ /.test(adapter)
+    || typeof e.entry_type !== 'string' || !e.entry_type.trim() || /[\r\n]/.test(e.entry_type)) {
+    return '类型或来源字段无效';
+  }
+  if (typeof e.text !== 'string' || !e.text.trim()
+    || !Array.isArray(e.topic_tags) || e.topic_tags.some((v) => typeof v !== 'string')
+    || !Array.isArray(e.evidence_links) || !Array.isArray(e.provenance?.message_ids)
+    || typeof e.provenance.session_id !== 'string' || !Array.isArray(e.triples)
+    || e.triples.some((t) => !t || ![t.subject, t.attribute, t.value].every((v) => typeof v === 'string'))) {
+    return '正文、标签、证据或三元组不完整';
+  }
+  if (!SENSITIVITIES.has(e.sensitivity) || !['domain', 'shared_core'].includes(e.identity_scope)
+    || typeof e.shareable !== 'boolean' || typeof e.archived_topic !== 'boolean') {
+    return '可见性字段无效';
+  }
+  return null;
+}
 
 /** 初始化持久度 = max(全局初值, 本类型 floor)，保证"出生即达标"（R-123）。 */
 function initialPersistence(entryType, cfg) {
@@ -30,15 +56,15 @@ export function buildEntry(c, domain, cfg, now = Date.now()) {
   const prior = logit(domain.trustPrior ?? 0.5);
   const seq = c.triples ?? [];
 
-  return {
+  const entry = {
     id: newUlid(t),
     domain_id: domain.id,
     source_ref: c.sourceRef,
-    provenance: c.provenance,
+    provenance: { session_id: '', message_ids: [], source_content_hash: '', ...c.provenance },
     observed_at: c.observedAt ?? t,
     recorded_at: t,
-    text: c.text,
-    entry_type: c.entryType,
+    text: String(c.text ?? '').replace(/\r\n?/g, '\n').trimEnd(),
+    entry_type: c.entryType ?? 'fact',
     topic_tags: c.topicTags ?? [],
     triples: seq.map((x) => ({
       subject: x.subject,
@@ -80,6 +106,9 @@ export function buildEntry(c, domain, cfg, now = Date.now()) {
     // 建出来时还没有向量：索引阶段按"这次真的拿到了向量吗"翻成 0
     embedding_pending: true,
   };
+  const issue = entryFormatIssue(entry);
+  if (issue) throw new TypeError('记忆写入失败，' + issue);
+  return entry;
 }
 
 /** 身份类 attribute 白名单：命中即视为"关于用户身份的记忆"。 */

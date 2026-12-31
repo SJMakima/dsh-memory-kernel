@@ -19,7 +19,7 @@ import { loadEntries, upsertEntryRow, rowToEntry } from './entry.js';
 import { clearVocab } from './vocab.js';
 import { mineCooccurrenceLinks } from './links.js';
 import {
-  readFileSafe, writeFileAtomic, upsertBlock, removeBlock, parseMarkdownFile, listMarkdownFiles,
+  readFileSafe, writeFileAtomic, upsertBlock, removeBlock, hasBlock, parseMarkdownFile, listMarkdownFiles,
 } from '../storage/md.js';
 import { withFileLock } from '../storage/lock.js';
 import { dbTx } from '../storage/db.js';
@@ -287,17 +287,25 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
       };
 
       try {
-        await withFileLock(src, async () => {
+        // 统一按热、冷顺序拿锁。先写好目标文件，目标写入失败时不碰原文。
+        await withFileLock(src, () => withFileLock(cold, async () => {
           const md = await readFileSafe(src);
-          await writeFileAtomic(src, removeBlock(md, e.id));
-          await files.refreshFileSha(src);
-        });
-        // 冷文件是第二个被写的文件，必须单独刷 sha（否则下轮 6a 当成手改）
-        await withFileLock(cold, async () => {
-          const next = upsertBlock(await readFileSafe(cold), coldEntry);
+          if (!hasBlock(md, e.id)) throw new Error('冷存源条目已消失');
+          const previous = await readFileSafe(cold);
+          if (hasBlock(previous, e.id)) throw new Error('目标文件已含同 ID，需核实两个副本');
+          const next = upsertBlock(previous, coldEntry);
+          const remaining = removeBlock(md, e.id);
           await writeFileAtomic(cold, next);
+          try {
+            await writeFileAtomic(src, remaining);
+          } catch (err) {
+            // 只在热副本仍在时撤销目标写入。异常退出留下的双份由重建预检拦截。
+            if (hasBlock(await readFileSafe(src), e.id)) await writeFileAtomic(cold, previous);
+            throw err;
+          }
+          await files.refreshFileSha(src, remaining);
           await files.refreshFileSha(cold, next);
-        });
+        }));
         pendingMdWrites.add(path.relative(cfg.storage.root, src).replace(/\\/g, '/'));
         pendingMdWrites.add(path.relative(cfg.storage.root, cold).replace(/\\/g, '/'));
       } catch (err) {
@@ -310,19 +318,17 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
         db.prepare('UPDATE entries SET cold = 1, last_decay_at = ?, persistence_at_decay = ? WHERE id = ?')
           .run(snapshotTs, coldEntry.persistence_at_decay, e.id);
         db.prepare('DELETE FROM entries_fts WHERE entry_id = ?').run(e.id);
-        countFtsDelete(1);                 // 冷存移动也是一次 FTS 删改（9a 的窗口内）
         db.prepare('DELETE FROM entry_triples WHERE entry_id = ?').run(e.id);   // 一跳扩展不涉及冷存
+        db.prepare('DELETE FROM entries_fts_cold WHERE entry_id = ?').run(e.id);
+        db.prepare('INSERT INTO entries_fts_cold(tokens, entry_id, domain_id) VALUES (?, ?, ?)')
+          .run(tokens, e.id, e.domain_id);
       });
-      // 冷表：删 + 加（移动不是 UPDATE）
-      db.prepare('DELETE FROM entries_fts_cold WHERE entry_id = ?').run(e.id);
-      db.prepare('INSERT INTO entries_fts_cold(tokens, entry_id, domain_id) VALUES (?, ?, ?)')
-        .run(tokens, e.id, e.domain_id);
+      countFtsDelete(1);                   // 冷存移动也是一次 FTS 删改（9a 的窗口内）
 
-      vec.remove(e.id, e.domain_id);
-      write.decShardCount(e.domain_id);      // 唯一允许 -1 的调用点
+      if (vec.remove(e.id, e.domain_id)) write.decShardCount(e.domain_id);
       archived++;
     }
-    clearVocab();                            // 剔除冷存残留，让词表懒重建
+    clearVocab(db);                          // 剔除本库的冷存残留，让词表懒重建
     return { archived };
   }
 
@@ -359,6 +365,8 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
    */
   function step9bReconcileShards(touchedDomainIds) {
     if (!cfg.dream.steps.reconcileShards) return { skipped: 'disabled' };
+    if (!vec.enabled) return { skipped: 'vec-disabled' };
+    if (!vec.canPartition) return { skipped: 'per-domain-tables' };
     const full = dreamCount === 1 || dreamCount % cfg.dream.reconcileFullEveryNDreams === 0;
     if (!full && touchedDomainIds.length === 0) return { scope: 'none' };
 
@@ -366,9 +374,10 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
     const rows = db.prepare(`SELECT domain_id, COUNT(*) AS n FROM entries_vec ${scope} GROUP BY domain_id`)
       .all(...(full ? [] : touchedDomainIds));
     const truth = new Map(rows.map((r) => [r.domain_id, r.n]));
-    const targets = full
+    const targets = new Set(full
       ? db.prepare('SELECT domain_id FROM vec_shards').all().map((r) => r.domain_id)
-      : touchedDomainIds;
+      : touchedDomainIds);
+    for (const id of truth.keys()) targets.add(id);
 
     const drift = [];
     for (const id of targets) {
@@ -376,7 +385,9 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
       const cur = vec.shardCount(id);
       if (n !== cur) {
         drift.push({ domainId: id, recorded: cur, actual: n });
-        db.prepare('UPDATE vec_shards SET vector_count = ?, updated_at = ? WHERE domain_id = ?').run(n, Date.now(), id);
+        db.prepare(`INSERT INTO vec_shards(domain_id, vector_count, updated_at) VALUES (?, ?, ?)
+                    ON CONFLICT(domain_id) DO UPDATE SET vector_count = excluded.vector_count,
+                      updated_at = excluded.updated_at`).run(id, n, Date.now());
       }
     }
     for (const d of drift) audit.shardDrift(d);
@@ -492,6 +503,7 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
                GROUP_CONCAT(DISTINCT e.id) AS ids
         FROM entry_triples t JOIN entries e ON e.id = t.entry_id
         WHERE t.domain_id = ? AND e.cold = 0 AND e.superseded_by IS NULL AND e.entry_type = 'fact'
+          AND e.sensitivity = 'normal' AND e.archived_topic = 0
         GROUP BY t.subject_key, t.attribute
         HAVING n >= 2
         ORDER BY n DESC, t.subject_key, t.attribute
@@ -635,7 +647,7 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
 
     const fresh = db.prepare(`
       SELECT id, domain_id, text FROM entries
-      WHERE cold = 0 AND superseded_by IS NULL AND recorded_at >= ?
+      WHERE cold = 0 AND superseded_by IS NULL AND sensitivity = 'normal' AND archived_topic = 0 AND recorded_at >= ?
       ORDER BY recorded_at DESC LIMIT ?`).all(snapshotTs - lookbackDays * 864e5, maxPairsPerRun * 2);
     if (!fresh.length) return { skipped: 'no-recent-entries' };
 
@@ -649,7 +661,8 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
       for (const h of hits) {
         const hitId = h.id ?? h.entry_id;
         if (!hitId || hitId === e.id || seen.has(`${e.id}\u0000${hitId}`)) continue;
-        const other = db.prepare('SELECT id, text FROM entries WHERE id = ? AND cold = 0 AND superseded_by IS NULL').get(hitId);
+        const other = db.prepare(`SELECT id, text FROM entries WHERE id = ? AND domain_id = ? AND cold = 0
+          AND superseded_by IS NULL AND sensitivity = 'normal' AND archived_topic = 0`).get(hitId, e.domain_id);
         if (!other || other.text === e.text) continue;
         seen.add(`${e.id}\u0000${hitId}`);
         seen.add(`${hitId}\u0000${e.id}`);

@@ -1,8 +1,9 @@
 /**
  * 把本仓库的内核与 DSH 适配入口同步到宿主插件目录（唯一真源 → 部署产物）。
  *
- *   node scripts/sync-to-dsh.mjs           # 同步 + 冒烟
- *   node scripts/sync-to-dsh.mjs --check   # 只校验差异，不写
+ *   node scripts/sync-to-dsh.mjs           # 同步映射内的源码文件
+ *   node scripts/sync-to-dsh.mjs --check   # 只校验差异，不写。有差异时退出码 1
+ *   node scripts/sync-to-dsh.mjs --stage <dir>  # 生成独立副本
  *
  * 部署目标：$DSH_HOME/plugins/dsh-memory-kernel（默认 ~/.dsh/plugins/…）。
  * 同步范围：src/**（内核）+ dsh/lib-index.js → lib/index.js（cordis 入口）+ dsh/cordis.patch.yml。
@@ -20,7 +21,14 @@ const project = path.resolve(here, '..');
 const home = process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
 const target = process.env.DSH_PLUGIN_DIR ?? path.join(home, 'plugins', 'dsh-memory-kernel');
 
-const CHECK = process.argv.includes('--check');
+// 不认识的选项必须停止，拼错 --check 不应启动真实同步。
+const args = process.argv.slice(2);
+const CHECK = args.length === 1 && args[0] === '--check';
+const stageDir = args.length === 2 && args[0] === '--stage' && !args[1].startsWith('-') ? args[1] : null;
+if (args.length && !CHECK && !stageDir?.trim()) {
+  console.error('用法：node scripts/sync-to-dsh.mjs [--check | --stage <目录>]');
+  process.exit(2);
+}
 
 /** 相对项目 → 相对插件目录 的映射（键为目录/文件，值为目标路径）。 */
 const mapping = [
@@ -68,10 +76,7 @@ if (!srcExists || !entryExists) {
 //      （按 mapping 结构落盘），再设 DSH_PLUGIN_DIR=<dir> 重跑 --check 完成逐文件比较；
 //   ② 本机宿主：DSH_PLUGIN_DIR 指向 ~/.dsh/plugins/dsh-memory-kernel。
 // 不再指向发布包里不存在的 deploy/ 目录。
-const stageIdx = process.argv.indexOf('--stage');
-if (stageIdx > 0) {
-  const stageDir = process.argv[stageIdx + 1];
-  if (!stageDir) { console.error('--stage 需要目标目录参数'); process.exit(1); }
+if (stageDir) {
   for (const { from, to } of mapping) {
     const a = path.join(project, from);
     const b = path.join(stageDir, to);
@@ -122,8 +127,8 @@ console.log(`检测到 ${diffs.length} 处差异：`);
 for (const d of diffs) console.log(`  - ${d}`);
 
 if (CHECK) {
-  console.log('\n（--check 模式，未写入。去掉 --check 执行同步。）');
-  process.exit(0);
+  console.log('\n（--check 模式，未写入。请核对差异。）');
+  process.exit(1);
 }
 
 for (const { from, to } of mapping) {

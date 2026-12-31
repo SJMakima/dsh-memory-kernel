@@ -29,9 +29,22 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { readFileSafe, removeBlock, hasBlock, countBlocks, writeFileAtomic } from '../storage/md.js';
 import { withFileLock } from '../storage/lock.js';
+import { isColdPath, normalizePath } from '../pure/paths.js';
 import { dbTx } from '../storage/db.js';
+import { clearVocab } from './vocab.js';
 
 const TOMBSTONE_DIR = '.tombstones';
+
+// L2 的 facts 会复制三元组值。遗忘还要清理已退役版本的内容，保留 ID 和版本链供审计。
+export function redactForgottenFacts(db, ids) {
+  if (!ids.size) return 0;
+  return db.prepare(`UPDATE derived_objects
+    SET payload = '{}', status = CASE WHEN status = 'active' THEN 'stale' ELSE status END
+    WHERE layer = 'L2' AND payload != '{}' AND EXISTS (
+      SELECT 1 FROM json_each(CASE WHEN json_valid(sources) THEN sources ELSE '[]' END) s
+      WHERE s.value IN (SELECT value FROM json_each(?))
+    )`).run(JSON.stringify([...ids])).changes;
+}
 
 export function createForgetter({ db, cfg, vec, files, audit, write }) {
   /**
@@ -134,7 +147,7 @@ export function createForgetter({ db, cfg, vec, files, audit, write }) {
         let names = [];
         try { names = (await fs.readdir(coldDir)).filter((f) => f.endsWith('.md')).sort(); } catch (dirErr) { names = []; coldDirErr = `readdir ${coldDir}: ${dirErr?.code ?? dirErr?.message ?? dirErr}`; }
         for (const f of names) {
-          const p = path.join(coldDir, f);
+          const p = normalizePath(path.join(coldDir, f));
           let t = '';
           try { t = await readFileSafe(p); } catch (e_) { mdIoErr ??= `read ${p}: ${e_?.code ?? e_?.message ?? e_}`; continue; }
           if (hasBlock(t, entryId)) { coldP = p; mdText = t; break; }
@@ -158,7 +171,7 @@ export function createForgetter({ db, cfg, vec, files, audit, write }) {
           if (countBlocks(after) === 0) {
             await fs.rm(mdPath, { force: true }).catch(() => {});
             files.deleteFileRow?.(mdPath);
-            positions.coldFile = mdPath.endsWith('/cold/') || mdPath.includes('/cold/') ? 'removed' : 'removed-empty';
+            positions.coldFile = isColdPath(mdPath) ? 'removed' : 'removed-empty';
           } else {
             await files.refreshFileSha(mdPath, after).catch(() => {});
           }
@@ -196,20 +209,22 @@ export function createForgetter({ db, cfg, vec, files, audit, write }) {
         db.prepare('DELETE FROM entries_fts_cold WHERE entry_id = ?').run(entryId);
         db.prepare('DELETE FROM entry_triples WHERE entry_id = ?').run(entryId);
         db.prepare('DELETE FROM entries WHERE id = ?').run(entryId);
+        positions.derivedRedacted = redactForgottenFacts(db, new Set([entryId]));
         positions.sqlite = 'deleted';
       });
+      clearVocab(db, domainId);
     } catch (err) {
       degraded = true;
       positions.sqlite = `failed: ${String(err?.message ?? err).slice(0, 120)}`;
     }
 
     /* ── ③ 向量行 + 内存索引 ──────────────────────── */
-    if (vec?.enabled) {
+    if (vec?.storageAvailable) {
       try {
-        vec.remove(entryId, domainId);
-        db.prepare(`UPDATE vec_shards SET vector_count = MAX(0, vector_count - 1), updated_at = ?
-                    WHERE domain_id = ?`).run(Date.now(), domainId);
-        positions.vector = 'removed';
+        if (vec.remove(entryId, domainId)) {
+          write.decShardCount(domainId);
+          positions.vector = 'removed';
+        }
       } catch (err) {
         degraded = true;
         positions.vector = `failed: ${String(err?.message ?? err).slice(0, 120)}`;

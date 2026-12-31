@@ -28,7 +28,7 @@ import z from '@deepseek-ai/schemastery';
 import { createKernel } from '../src/kernel.js';
 import { createLexVecEmbedder } from '../src/adapters/lexvec-embedder.js';
 import { createLlmRouter } from '../src/adapters/llm-router.js';
-import { expandAttributeAliases, synonymExtrasFor, DOMAIN_ID_RE } from '../src/pure/normalize.js';
+import { DOMAIN_ID_RE } from '../src/pure/normalize.js';
 import { readableEntry } from '../src/pure/assembly.js';
 import { taskBacklog } from '../src/core/tasks.js';
 import { defineDomain } from '../src/adapters/local-archive.js';
@@ -77,7 +77,11 @@ export const Config = z.object({
     .extra('volatile', true),
 });
 
-const SESSION = 'dsh:tool';
+// 只取宿主 agent.session.id。agent.id 可跨会话复用，工具入参不具备身份效力。
+function sessionOf(agent) {
+  const sid = agent?.session?.id;
+  return typeof sid === 'string' && sid.trim() ? sid : null;
+}
 
 /** 工具结果条目的 JSON Schema 片段（search 输出复用）。 */
 const hitItemSchema = {
@@ -247,9 +251,8 @@ export async function apply(ctx, config) {
   const synonymsPath = path.join(root, 'query-synonyms.json');
   try {
     const saved = JSON.parse(await fs.readFile(synonymsPath, 'utf8'));
-    if (Array.isArray(saved) && saved.length) {
+    if (Array.isArray(saved)) {
       kernel.health.applyConfigPatch({ retrieve: { synonymGroups: saved } });
-      setSynonymGroups(saved);
     }
   } catch { /* 没有文件 = 用 DEFAULTS 预置词典 */ }
 
@@ -279,7 +282,9 @@ export async function apply(ctx, config) {
   // （同款先例：dsh-agent 的 modelSwitchNotice；GUIDE 已教 LLM 这是系统注入不是用户发言）。
   // 抽取（管道 2）：turn 变化时把本轮 user 消息喂 kernel.extract——LLM 适配未完成前
   // extract 会抛（createKernel 未注入 llm），catch 记录，骨架与开关就位。
-  const dynCache = new Map();           // sessionId -> 动态段文本（最近一次 preStep 结果）
+  const enabledFor = (sid) => Boolean(sid && kernel.cfg.plugin.enabled
+    && !kernel.cfg.plugin.blockedSessions?.includes(sid));
+  const isNotice = (m) => m?.source?.kind === 'memory-context';
   const extractCursor = new Map();      // sessionId -> 已抽取的 turn
   const adaptMessages = (msgs) => (msgs ?? []).map((m) => ({
     role: m.role ?? 'user',
@@ -306,7 +311,7 @@ export async function apply(ctx, config) {
       if (!frame || typeof frame.attemptId !== 'string') return;
       const sid = frame.attemptId.slice(0, frame.attemptId.lastIndexOf(':'));
       if (frame.type === 'start') {
-        if (seenSessions.has(sid)) {
+        if (seenSessions.has(sid) && enabledFor(sid)) {
           // 兜底：end 帧丢失（崩溃/断流）的 attempt 会滞留，超 50 个清最老
           if (liveStreams.size > 50) { const oldest = liveStreams.keys().next().value; liveStreams.delete(oldest); }
           liveStreams.set(frame.attemptId, { sid, text: '' });
@@ -323,7 +328,7 @@ export async function apply(ctx, config) {
         const st = liveStreams.get(frame.attemptId);
         liveStreams.delete(frame.attemptId);
         // 只收 assistant/message（真正落库的回复）；assistant/attempt 是失败/中断的空壳
-        if (!st || frame.outcome?.eventType !== 'assistant/message') return;
+        if (!st || !enabledFor(st.sid) || frame.outcome?.eventType !== 'assistant/message') return;
         const text = st.text.trim();
         if (!text || kernel.cfg.transcript?.enabled === false) return;
         try { void kernel.memory.appendTranscript({ sessionId: st.sid, messages: [{ role: 'assistant', content: text, ts: Date.now() }] }).catch((e) => { void kernel.audit?.write?.('transcript-append-failed', { sessionId: st.sid, error: String(e?.message ?? e).slice(0, 200) }); }); } catch { /* 不阻塞 */ }
@@ -335,77 +340,60 @@ export async function apply(ctx, config) {
     ctx.on('agent/pre-step', async ({ agent, messages, signal, turn }, next) => {
       const decision = await next();
       if (decision.kind === 'reject' || signal?.aborted) return decision;
-      const sid = agent?.session?.id ?? null;
-      // 【R-140】登记：assistant-stream 只记见过的会话。Set 按插入序淘汰最老，
-      // 上限 500 防长驻进程无界增长（会话 ID 数远小于消息数，淘汰丢的只是"可补记资格"）
-      if (sid) { seenSessions.add(sid); if (seenSessions.size > 500) seenSessions.delete(seenSessions.values().next().value); }
-      const blockedList = kernel.cfg.plugin.blockedSessions ?? [];
-      const active = kernel.cfg.plugin.enabled && sid && !blockedList.includes(sid);
-      if (!sid) return decision;
-
-      // 管道 1：异步预计算动态段，存缓存供本 decision 与后续 step 复用
-      if (active) {
-        // 【R-108】对话流水：把本轮消息机械追加进 transcript（幂等靠内容哈希，重复灌入无副作用）。
-        // 这一步**不做任何判断**——提炼成事实永远走 memory_remember 或 LLM 抽取（有判断的路径）。
-        if (kernel.cfg.transcript?.enabled !== false) {
-          try { void kernel.memory.appendTranscript({ sessionId: sid, messages: adaptMessages(messages) }).catch((e) => { void kernel.audit?.write?.('transcript-append-failed', { sessionId: sid, error: String(e?.message ?? e).slice(0, 200) }); }); } catch { /* 不阻塞对话 */ }
-        }
-        try {
-          const out = await kernel.memory.preStep({ sessionId: sid, messages: adaptMessages(messages), requestId: undefined });
-          if (out?.skipped) {
-            dynCache.delete(sid);
-          } else {
-            const dyn = [...(out.messages ?? [])].reverse().find((m) => typeof m.content === 'string' && m.content.includes('<memory_context>'));
-            if (dyn) dynCache.set(sid, dyn.content);
-          }
-        } catch { /* 检索失败不阻塞对话 */ }
-      } else {
-        dynCache.delete(sid);
+      const sid = sessionOf(agent);
+      // 历史通知只按宿主来源标记移除，不丢掉讨论标签的普通用户消息。
+      const kept = (decision.messages ?? messages ?? []).filter((m) => !isNotice(m));
+      const clean = { ...decision, messages: kept };
+      if (!enabledFor(sid)) {
+        if (sid) seenSessions.delete(sid);
+        return clean;
       }
-
-      // 注入：【全量审查 M3】notice 会随宿主历史持久化并回流到后续轮的 messages
-      // （已实测确认）——若只做尾部替换，历史中间的旧 notice 会逐轮堆积（违反 R-4
-      // "动态段逐轮剥离"）。因此每轮先全量剥掉历史 notice，再追加本轮最新的一份——
-      // 任意时刻上下文里至多一条，且始终是最新状态。
-      const dynText = dynCache.get(sid);
+      seenSessions.add(sid);
+      if (seenSessions.size > 500) seenSessions.delete(seenSessions.values().next().value);
+      const adapted = adaptMessages((messages ?? []).filter((m) => !isNotice(m)));
+      if (kernel.cfg.transcript?.enabled !== false) {
+        try {
+          void kernel.memory.appendTranscript({ sessionId: sid, messages: adapted })
+            .catch(() => kernel.audit?.write?.('transcript-append-failed', { sessionId: sid }));
+        } catch { /* 不阻塞主对话 */ }
+      }
+      // 每次只使用本轮动态段。预检短路、查询失败或切换禁用状态时不沿用上轮正文。
+      let dynText;
+      try {
+        const out = await kernel.memory.preStep({ sessionId: sid, messages: adapted });
+        if (!out?.skipped) dynText = out?.dynamic;
+      } catch { /* 不阻塞主对话 */ }
+      if (!enabledFor(sid) || signal?.aborted) return clean;
       if (dynText) {
-        const isNotice = (m) => m?.source?.kind === 'memory-context' ||
-          (Array.isArray(m?.content) ? m.content.some((c) => typeof c?.text === 'string' && c.text.includes('<memory_context>'))
-            : typeof m?.content === 'string' && m.content.includes('<memory_context>'));
-        const kept = decision.messages.filter((m) => !isNotice(m));
         const notice = {
           role: 'user',
           content: [{ type: 'text', text: dynText }],
           source: { kind: 'memory-context', form: 'notice' },
           id: `mem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
         };
-        decision.messages = [...kept, notice];
-        console.error(`[dsh-memory-kernel] 注入动态段 ${dynText.length} 字（剥旧 ${decision.messages.length - kept.length - 1} 条）→ ${sid.slice(0, 24)}`); // 排查期临时日志
+        clean.messages = [...kept, notice];
       }
 
       // 管道 2：turn 变化触发抽取。【R-127】闸门 = cfg.llm.enabled（此前判的是 cfg.extractEnabled——
       // 那个键从没存在过，等于永远不触发）。默认关闭，所以"没开 LLM"时行为与接入前完全一致。
       const turnNo = typeof turn === 'number' ? turn : 0;
-      if (active && kernel.cfg.llm?.enabled === true && extractCursor.get(sid) !== turnNo) {
+      if (kernel.cfg.llm?.enabled === true && extractCursor.get(sid) !== turnNo) {
         extractCursor.set(sid, turnNo);
-        const adapted = adaptMessages(messages);
         const lastUser = [...adapted].reverse().find((m) => m.role === 'user');
         if (lastUser) {
           void kernel.memory.extract({ sessionId: sid, text: lastUser.content })
             .catch((e) => { void kernel.audit?.write?.('extract-failed', { sessionId: sid, error: String(e?.message ?? e) }); });
         }
       }
-      return decision;
+      return clean;
     }, { prepend: false });
   } catch (e) {
     console.error(`[dsh-memory-kernel] agent/pre-step 钩子注册失败（DSH 版本差异？）: ${String(e)}`);
   }
 
   /** 工具统一闸门：总开关 → 会话黑名单。黑名单会话 = "这条会话不带记忆"（工具返回 disabled）。 */
-  const gate = (exec) => {
-    // sid 多级兜底：session.id → agent.id → 'anonymous'。每次调用都记录——
-    // 若列表里出现 anonymous，说明 session.id 取值路径有问题（而不是没调用）。
-    const sid = exec?.agent?.session?.id ?? exec?.agent?.id ?? 'anonymous';
+  const gate = (sid) => {
+    if (!sid) return { status: 'disabled', reason: 'missing-session' };
     {
       const rec = recentSessions.get(sid) ?? { id: sid, lastAt: 0, calls: 0 };
       rec.lastAt = Date.now();
@@ -417,7 +405,6 @@ export async function apply(ctx, config) {
         if (oldest) recentSessions.delete(oldest.id);
       }
     }
-    console.error(`[dsh-memory-kernel] gate sid=${String(sid).slice(0, 40)}`); // 排查期临时日志
     if (kernel.cfg.plugin.enabled === false) return { status: 'disabled', reason: 'plugin-disabled' };
     if (sid && (kernel.cfg.plugin.blockedSessions ?? []).includes(sid)) {
       return { status: 'disabled', reason: 'session-blocked' };
@@ -428,6 +415,7 @@ export async function apply(ctx, config) {
   // 会被宿主的 output 校验（additionalProperties:false）判 invalid，Agent 只看到报错还会重试烧 token。
   const DISABLED_SHAPE = {
     memory_search: { count: 0, results: [] },
+    memory_inner: { written: 0 },
     memory_remember: { status: 'skipped: 本会话已关闭记忆' },
     memory_context: { found: false },
     memory_dream: { ok: false },
@@ -437,9 +425,10 @@ export async function apply(ctx, config) {
   const tool = (def) => {
     const orig = def.execute;
     ctx.tools.register({ ...def, execute: async (args, exec) => {
-      const denied = gate(exec);
+      const sid = sessionOf(exec?.agent);
+      const denied = gate(sid);
       if (denied) return DISABLED_SHAPE[def.name] ?? denied;
-      return orig(args, exec);
+      return orig(args, sid);
     } });
   };
 
@@ -490,9 +479,9 @@ export async function apply(ctx, config) {
             : ''),
       }],
     },
-    async execute(args) {
+    async execute(args, sid) {
       const r = await kernel.memory.search({
-        sessionId: SESSION,
+        sessionId: sid,
         query: args.query,
         topK: args.top_k,
         includeCold: args.include_cold === true,
@@ -570,7 +559,7 @@ export async function apply(ctx, config) {
         text: value.status === 'disabled' ? '本会话已关闭记忆功能。' : `写入结果：${value.status}${value.entry_id ? `（${value.entry_id}）` : ''}`,
       }],
     },
-    async execute(args) {
+    async execute(args, sid) {
       const locator = `dsh-tool:${Date.now()}`;
       const r = await kernel.memory.remember({
         domainId: 'dsh',
@@ -580,17 +569,15 @@ export async function apply(ctx, config) {
         triples: args.triples ?? [],
         emotion: args.emotion,
         emotionOwner: args.emotion_owner,
-        sessionId: SESSION,
+        sessionId: sid,
         sourceRef: { adapter_id: 'dsh', locator },
         provenance: {
-          session_id: SESSION, message_ids: [locator], extract_task_id: 'dsh-tool',
+          session_id: sid, message_ids: [locator], extract_task_id: 'dsh-tool',
           model_version: 'manual', extracted_at: Date.now(), source_content_hash: '',
         },
       });
-      return {
-        status: r.status,
-        entry_id: r.entry?.id ?? r.entryId ?? r.existingId ?? null,
-      };
+      const id = r.entry?.id ?? r.existingId;
+      return { status: r.status, ...(id ? { entry_id: id } : {}) };
     },
   });
 
@@ -630,14 +617,14 @@ export async function apply(ctx, config) {
         text: value.written > 0 ? '已记下。' : '未写入（内容为空或与最近记录重复）。',
       }],
     },
-    async execute(args) {
+    async execute(args, sid) {
       const now = Date.now();
-      const r = kernel.memory.appendInner({ sessionId: SESSION, notes: [{ text: args.text, ts: now }] });
+      const r = kernel.memory.appendInner({ sessionId: sid, notes: [{ text: args.text, ts: now }] });
       // 【R-142】felt 第一手同落：传了 emotion 才写 emotion_log（source='self'）。
       // 两条线不混：inner_log 存"为什么"，emotion_log 存"什么情绪"。
       let moodWritten = 0;
       if (args.emotion) {
-        try { moodWritten = kernel.memory.appendEmotionSelf({ sessionId: SESSION, emotion: args.emotion, note: args.text.slice(0, 120), now }).written; } catch { /* 不阻塞 */ }
+        try { moodWritten = kernel.memory.appendEmotionSelf({ sessionId: sid, emotion: args.emotion, note: args.text.slice(0, 120), now }).written; } catch { /* 不阻塞 */ }
       }
       return { written: r.written + moodWritten };
     },
@@ -673,17 +660,15 @@ export async function apply(ctx, config) {
         text: value.status === 'disabled' ? '本会话已关闭记忆功能。' : (value.found ? `${value.id}：${value.text}` : '未找到该记忆。'),
       }],
     },
-    async execute(args) {
-      // 【v4.29】context 现在要求可信会话身份：SESSION 是宿主侧常量（'dsh:tool'），
-      // Agent 只能传 entry_id，传不了身份——跨会话 private 条目在此被拒（fail-closed）。
-      const r = await kernel.memory.context(args.entry_id, { sessionId: SESSION });
+    async execute(args, sid) {
+      const r = await kernel.memory.context(args.entry_id, { sessionId: sid });
       if (!r) return { found: false };
       return {
         found: true,
         id: r.entry.id,
         text: r.entry.text,
         type: r.entry.entry_type,
-        source_text: r.original?.text ?? null,
+        ...(typeof r.original?.text === 'string' ? { source_text: r.original.text } : {}),
       };
     },
   });
@@ -723,8 +708,9 @@ export async function apply(ctx, config) {
           : `${value.entry_id} 不在库里（可能已忘过），未做任何改动。`,
       }],
     },
-    async execute(args) {
-      const r = await kernel.lifecycle.forget(String(args.entry_id ?? ''), {
+    async execute(args, sid) {
+      const r = await kernel.lifecycle.forgetFor(String(args.entry_id ?? ''), {
+        sessionId: sid,
         confirmId: String(args.confirm ?? ''),
         reason: args.reason ? String(args.reason).slice(0, 200) : undefined,
       });
@@ -1136,14 +1122,7 @@ async function status() {
             const q = String(body?.query ?? '').trim();
             if (!q) return json(res, 400, { error: 'query required' });
             // 与 ftsSearch 完全同款的两个扩展入口——所见即检索所得
-            const expanded = expandAttributeAliases(q);
-            const extras = synonymExtrasFor(q).split(' ').filter(Boolean);
-            return json(res, 200, {
-              query: q,
-              expandedQuery: expanded !== q ? expanded : null,   // attribute 别名替换（通常 query 不涉及）
-              expansionWords: extras,                             // 同义组扩展出的词（ftsSearch 以 "词"* 前缀并入 OR）
-              enabled: kernel.cfg.retrieve.queryExpansion !== false,
-            });
+            return json(res, 200, kernel.health.synonymDiagnostics(q));
           }
           if (req.method === 'POST' && sub === '/actions/rebuild') {
             if (rebuildProgress.running) return json(res, 409, { error: 'rebuild 已在进行中' });
