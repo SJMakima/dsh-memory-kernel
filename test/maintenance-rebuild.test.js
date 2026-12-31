@@ -58,7 +58,7 @@ test('I5：坏 Markdown、来源读取失败或写表异常均不清空有效索
     'vec_shards', 'entry_links', ...(k.vec.enabled ? ['entries_vec'] : [])]
     .map((table) => k.db.prepare('SELECT * FROM ' + table).all());
   const before = snapshot();
-  for (const bad of [md.replace(/^recorded_at: .+$/m, 'recorded_at: invalid'),
+  for (const bad of ['', '   ', md.replace(/^recorded_at: .+$/m, 'recorded_at: invalid'),
     md.replace(/^topic_tags: .+$/m, 'topic_tags: [broken'), md + md, '## malformed\ntext: |\n  损坏块\n']) {
     await fs.writeFile(file, bad);
     await assert.rejects(k.rebuild(), /Markdown|重建|rebuild/);

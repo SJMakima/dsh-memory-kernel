@@ -17,7 +17,7 @@ import { createKernel } from '../src/kernel.js';
 import { defineDomain } from '../src/adapters/local-archive.js';
 import { createRuleExtractor } from '../src/adapters/mock-extractor.js';
 import { createChatLlm } from '../src/adapters/llm-chat.js';
-import { createTools } from '../src/index.js';
+import { createTools, inspectStorage } from '../src/index.js';
 
 const argv = process.argv.slice(2);
 const cmd = argv[0];
@@ -38,6 +38,7 @@ if (!cmd || cmd === 'help' || cmd === '--help') {
   dsh-memory remember "<文本>" [--triple "主体|属性|值"]... [--tags a,b] [--type fact|pattern|boundary|skill]
   dsh-memory search "<查询>" [--top 5] [--cold]
   dsh-memory context <entry_id>
+  dsh-memory doctor --root <目录>  # 只读检查，错误返回非零
   dsh-memory extract "<消息>" [--message-id <id>]
   dsh-memory dream | rebuild | stats | backfill
   公共参数: --root <目录>  --domain <域id>
@@ -45,122 +46,132 @@ if (!cmd || cmd === 'help' || cmd === '--help') {
   process.exit(0);
 }
 
-const domain = defineDomain({ id: domainId });
-
-// 抽取器：给了 --api-key 就走 OpenAI 兼容接口；否则用规则版（只能认几种句式，图个能跑）
-const llm = flag('api-key', false)
-  ? createChatLlm({
-    apiKey: flag('api-key'),
-    baseUrl: flag('base-url', 'https://api.openai.com/v1'),
-    model: flag('llm-model', 'gpt-4o-mini'),
-  })
-  : createRuleExtractor();
-
-// 【R-159】CLI 与 DSH 宿主共库是真实场景：CLI 默认抢单写者锁（--shared 显式降为只读旁路）。
-let kernel;
-try {
-  kernel = await createKernel({
-    config: {
-      storage: { root, dbPath: path.join(root, 'index.db') },
-      embedding: { dim: DIM },
-    },
-    domains: [domain],
-    llm,
-    gitInit: false,
-    singleWriter: flag('shared', false) === true ? 'shared' : true,
-  });
-} catch (err) {
-  if (err?.name === 'WriterLockError') {
-    console.error(err.message);
-    console.error('提示：只是想看看数据的话，加 --shared 以只读方式打开。');
-    process.exit(1);
-  }
-  throw err;
+if (cmd === 'doctor') {
+  const report = await inspectStorage(root);
+  console.log(JSON.stringify(report, null, 2));
+  process.exitCode = report.ok ? 0 : 1;
+} else {
+  await runKernelCommand();
 }
-try {
-  await kernel.init();
-  await kernel.whenEmbeddingReady();
-  const tools = createTools(kernel);
-  const session = `${domainId}:cli`;
-  if (cmd === 'remember') {
-    const text = argv[1];
-    if (!text) throw new Error('缺少文本');
-    const triples = [];
-    for (let i = 0; i < argv.length; i++) {
-      if (argv[i] !== '--triple') continue;
-      const [subject, attribute, value] = String(argv[i + 1] ?? '').split('|');
-      if (!subject || !attribute || !value) throw new Error('--triple 格式应为 "主体|属性|值"');
-      triples.push({ subject, attribute, value });
+
+async function runKernelCommand() {
+  const domain = defineDomain({ id: domainId });
+
+  // 抽取器：给了 --api-key 就走 OpenAI 兼容接口；否则用规则版（只能认几种句式，图个能跑）
+  const llm = flag('api-key', false)
+    ? createChatLlm({
+      apiKey: flag('api-key'),
+      baseUrl: flag('base-url', 'https://api.openai.com/v1'),
+      model: flag('llm-model', 'gpt-4o-mini'),
+    })
+    : createRuleExtractor();
+
+  // 【R-159】CLI 与 DSH 宿主共库是真实场景：CLI 默认抢单写者锁（--shared 显式降为只读旁路）。
+  let kernel;
+  try {
+    kernel = await createKernel({
+      config: {
+        storage: { root, dbPath: path.join(root, 'index.db') },
+        embedding: { dim: DIM },
+      },
+      domains: [domain],
+      llm,
+      gitInit: false,
+      singleWriter: flag('shared', false) === true ? 'shared' : true,
+    });
+  } catch (err) {
+    if (err?.name === 'WriterLockError') {
+      console.error(err.message);
+      console.error('提示：只是想看看数据的话，加 --shared 以只读方式打开。');
+      process.exit(1);
     }
-    const res = await tools.memory_remember.handler({
-      text,
-      type: flag('type', 'fact'),
-      domain: domainId,
-      topic_tags: String(flag('tags', '')).split(',').filter(Boolean),
-      triples,
-      source: { adapter_id: domainId, locator: `cli:${Date.now()}` },
-    }, { sessionId: session });
-    console.log(JSON.stringify(res, null, 2));
-  } else if (cmd === 'search') {
-    const res = await tools.memory_search.handler({
-      query: argv[1] ?? '',
-      top_k: Number(flag('top', 0)) || undefined,
-      include_cold: flag('cold', false) === true,
-    }, { sessionId: session });
-    console.log(`intent=${res.intent} skip_vector=${res.skip_vector} ${res.elapsed_ms}ms`
-      + (res.ops_query ? ` cold_scan=${res.cold_scan_ms}ms` : ''));
-    if (!res.results.length) console.log('（没有命中）');
-    for (const [i, e] of res.results.entries()) {
-      const tri = e.triples.map((t) => `(${t.subject}·${t.attribute}=${t.value})`).join(' ');
-      console.log(`${i + 1}. [${e.id}] ${e.text} ${tri}`);
-      console.log(`   type=${e.type} p=${e.persistence} hits=${e.activation_count}${e.cold ? ' cold' : ''}`);
-    }
-  } else if (cmd === 'context') {
-    const res = await tools.memory_context.handler({ entry_id: argv[1] }, { sessionId: session });
-    console.log(JSON.stringify(res, null, 2));
-  } else if (cmd === 'dream') {
-    console.log(JSON.stringify((await kernel.lifecycle.dream()).steps, null, 2));
-  } else if (cmd === 'rebuild') {
-    console.log(JSON.stringify(await kernel.lifecycle.rebuild(), null, 2));
-  } else if (cmd === 'backfill') {
-    // 把"预热窗口 / RPC 超时"那批漏网的条目补进向量路（§18）
-    console.log(JSON.stringify(await kernel.lifecycle.backfillVectors(), null, 2));
-  } else if (cmd === 'extract') {
-    // P0b 入口：消息 → LLM 抽取 → 四分类 → 落盘
-    if (!argv[1]) throw new Error('缺少消息文本');
-    const res = await tools.memory_extract.handler(
-      { text: argv[1], message_id: flag('message-id', `cli:${Date.now()}`) },
-      { sessionId: session },
-    );
-    if (flag('api-key', false) === false) console.log('（规则版抽取器：只认几种常见句式；真抽取请加 --api-key）');
-    console.log(JSON.stringify(res, null, 2));
-  } else if (cmd === 'stats') {
-    // 【R-152】聚合统一走 health 组（src/core/stats.js）——bin 不再手写 SQL
-    console.log(JSON.stringify({
-      root,
-      domain: domainId,
-      ...kernel.health.stats(),
-      ftsRows: kernel.health.stats().ftsRows ?? undefined,
-      embeddingReady: kernel.vec.isReady(),
-      // 【R-137】向量索引**实际**形态：mem-exact 是目标态，其余都是降级。
-      vector: (() => {
-        const st = kernel.health.vec.stats();
-        return {
-          mode: kernel.health.vec.mode(domainId),
-          indexEnabled: st.enabled,
-          residentVectors: st.vectors,
-          residentBytes: st.bytes,
-          loadedDomains: st.domains,
-          dirtyDomains: st.dirtyDomains,
-          refusal: st.refusal ?? null,
-          sqliteVec: kernel.health.vec.info.version ?? null,
-        };
-      })(),
-    }, null, 2));
-  } else {
-    console.error(`未知命令: ${cmd}（用 help 看用法）`);
-    process.exitCode = 1;
+    throw err;
   }
-} finally {
-  await kernel.close();
+  try {
+    await kernel.init();
+    await kernel.whenEmbeddingReady();
+    const tools = createTools(kernel);
+    const session = `${domainId}:cli`;
+    if (cmd === 'remember') {
+      const text = argv[1];
+      if (!text) throw new Error('缺少文本');
+      const triples = [];
+      for (let i = 0; i < argv.length; i++) {
+        if (argv[i] !== '--triple') continue;
+        const [subject, attribute, value] = String(argv[i + 1] ?? '').split('|');
+        if (!subject || !attribute || !value) throw new Error('--triple 格式应为 "主体|属性|值"');
+        triples.push({ subject, attribute, value });
+      }
+      const res = await tools.memory_remember.handler({
+        text,
+        type: flag('type', 'fact'),
+        domain: domainId,
+        topic_tags: String(flag('tags', '')).split(',').filter(Boolean),
+        triples,
+        source: { adapter_id: domainId, locator: `cli:${Date.now()}` },
+      }, { sessionId: session });
+      console.log(JSON.stringify(res, null, 2));
+    } else if (cmd === 'search') {
+      const res = await tools.memory_search.handler({
+        query: argv[1] ?? '',
+        top_k: Number(flag('top', 0)) || undefined,
+        include_cold: flag('cold', false) === true,
+      }, { sessionId: session });
+      console.log(`intent=${res.intent} skip_vector=${res.skip_vector} ${res.elapsed_ms}ms`
+        + (res.ops_query ? ` cold_scan=${res.cold_scan_ms}ms` : ''));
+      if (!res.results.length) console.log('（没有命中）');
+      for (const [i, e] of res.results.entries()) {
+        const tri = e.triples.map((t) => `(${t.subject}·${t.attribute}=${t.value})`).join(' ');
+        console.log(`${i + 1}. [${e.id}] ${e.text} ${tri}`);
+        console.log(`   type=${e.type} p=${e.persistence} hits=${e.activation_count}${e.cold ? ' cold' : ''}`);
+      }
+    } else if (cmd === 'context') {
+      const res = await tools.memory_context.handler({ entry_id: argv[1] }, { sessionId: session });
+      console.log(JSON.stringify(res, null, 2));
+    } else if (cmd === 'dream') {
+      console.log(JSON.stringify((await kernel.lifecycle.dream()).steps, null, 2));
+    } else if (cmd === 'rebuild') {
+      console.log(JSON.stringify(await kernel.lifecycle.rebuild(), null, 2));
+    } else if (cmd === 'backfill') {
+      // 把"预热窗口 / RPC 超时"那批漏网的条目补进向量路（§18）
+      console.log(JSON.stringify(await kernel.lifecycle.backfillVectors(), null, 2));
+    } else if (cmd === 'extract') {
+      // P0b 入口：消息 → LLM 抽取 → 四分类 → 落盘
+      if (!argv[1]) throw new Error('缺少消息文本');
+      const res = await tools.memory_extract.handler(
+        { text: argv[1], message_id: flag('message-id', `cli:${Date.now()}`) },
+        { sessionId: session },
+      );
+      if (flag('api-key', false) === false) console.log('（规则版抽取器：只认几种常见句式；真抽取请加 --api-key）');
+      console.log(JSON.stringify(res, null, 2));
+    } else if (cmd === 'stats') {
+      // 【R-152】聚合统一走 health 组（src/core/stats.js）——bin 不再手写 SQL
+      console.log(JSON.stringify({
+        root,
+        domain: domainId,
+        ...kernel.health.stats(),
+        ftsRows: kernel.health.stats().ftsRows ?? undefined,
+        embeddingReady: kernel.vec.isReady(),
+        // 【R-137】向量索引**实际**形态：mem-exact 是目标态，其余都是降级。
+        vector: (() => {
+          const st = kernel.health.vec.stats();
+          return {
+            mode: kernel.health.vec.mode(domainId),
+            indexEnabled: st.enabled,
+            residentVectors: st.vectors,
+            residentBytes: st.bytes,
+            loadedDomains: st.domains,
+            dirtyDomains: st.dirtyDomains,
+            refusal: st.refusal ?? null,
+            sqliteVec: kernel.health.vec.info.version ?? null,
+          };
+        })(),
+      }, null, 2));
+    } else {
+      console.error(`未知命令: ${cmd}（用 help 看用法）`);
+      process.exitCode = 1;
+    }
+  } finally {
+    await kernel.close();
+  }
 }

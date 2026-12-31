@@ -45,7 +45,7 @@ export async function scanRebuildSource({ db, cfg, audit, domains }, progress = 
 
   const oldAccess = db?.prepare(`SELECT identity_scope, shareable, sensitivity, archived_topic
     FROM entries WHERE id = ? AND domain_id = ?`);
-  const indexed = db?.prepare('SELECT 1 FROM files WHERE path = ?');
+  const indexed = db?.prepare('SELECT sha256 FROM files WHERE path = ?');
   const legacyAccess = { preserved: 0, defaulted: 0 };
   const seen = new Set();
   const parsedFiles = [];
@@ -66,6 +66,12 @@ export async function scanRebuildSource({ db, cfg, audit, domains }, progress = 
     // 扫描之后文件消失是读取失败，不能用空文件替代，否则会把旧索引洗掉。
     const md = await fs.readFile(file, 'utf8');
     const list = parseMarkdownFile(md);
+    const digest = sha256(md);
+    if (!md.trim()) {
+      const prior = indexed?.get(file);
+      if (!prior) continue;
+      if (prior.sha256 !== digest) fail(file, '已索引的文件被清空');
+    }
     if ((md.trim() && !list.length) || list.length !== (md.match(/^##[ \t]/gm) ?? []).length) {
       // I12：新发现的纯垃圾/半截文件不能影响其余索引；原本有效的文件变坏则拒绝覆盖。
       if (!list.length && !indexed?.get(file)) {
@@ -75,7 +81,7 @@ export async function scanRebuildSource({ db, cfg, audit, domains }, progress = 
       }
       fail(file, '条目标题无法解析');
     }
-    parsedFiles.push({ path: file, domainId, info, sha: sha256(md) });
+    parsedFiles.push({ path: file, domainId, info, sha: digest });
     let skipped = 0;
     for (const e of list) {
       if (tombstoned.has(e.id)) { skipped++; continue; }

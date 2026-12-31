@@ -17,6 +17,7 @@ import { lazyPersistence } from './pure/lifecycle.js';
 import { createHostAdapter } from './adapters/host-adapter.js';
 
 export { createKernel } from './kernel.js';
+export { inspectStorage } from './core/doctor.js';
 export * from './pure/index.js';
 export { defineDomain, createLocalArchiveReader } from './adapters/local-archive.js';
 export { defineBiliDomain, defineDouyinDomain, defineVideoDomain, createVideoArchiveReader } from './adapters/video-archive.js';
