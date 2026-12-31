@@ -241,7 +241,7 @@ export function parseEntryBlock(block) {
   e.superseded_by = state.superseded_by ?? null;
   e.supersedes = Array.isArray(state.supersedes) ? state.supersedes : [];
 
-  // 老文件缺字段时留空，由重建按同域、同 ID 的旧行或域配置补齐。
+  // 老文件缺字段时留空，重建优先恢复同域同 ID 的旧行，缺少依据时不扩大共享范围。
   for (const key of ['identity_scope', 'shareable', 'sensitivity', 'archived_topic']) {
     if (Object.hasOwn(state, key)) e[key] = state[key];
   }

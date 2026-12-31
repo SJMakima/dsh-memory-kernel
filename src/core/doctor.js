@@ -46,7 +46,7 @@ export async function inspectStorage(root) {
     warn('tombstone-recovered', tombstoneCorrupt.length, '有损坏的遗忘记录，已按文件名识别，请检查原始备份。');
     warn('forgotten-in-files', report.source.skipped, '仍有已遗忘的 Markdown 块，重建会排除，请保留 .tombstones。');
     warn('legacy-index', legacyAccess.preserved, '旧格式的可见性仍依赖当前索引，请一并备份 index.db。');
-    warn('legacy-defaults', legacyAccess.defaulted, '没有可恢复的旧权限，请从备份核实这些条目的可见性。');
+    warn('legacy-defaults', legacyAccess.defaulted, '旧权限无法恢复。缺少敏感级别时重建会限制在来源会话，建议先核对备份。');
     if (!db) {
       issue('missing-index', 1, '未找到 index.db。核对资料目录和旧权限，再用原配置初始化。');
       return report;

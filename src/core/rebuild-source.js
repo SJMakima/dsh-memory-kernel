@@ -96,8 +96,10 @@ export async function scanRebuildSource({ db, cfg, audit, domains }, progress = 
           ...prior, shareable: !!prior.shareable, archived_topic: !!prior.archived_topic,
         } : {
           identity_scope: domain?.identityScope ?? 'domain',
-          shareable: domain?.shareableByDefault ?? false,
-          sensitivity: domain?.defaultSensitivity ?? 'normal',
+          // 旧库和条目级元数据都缺失时，域默认值不能证明这条记忆曾允许跨会话共享。
+          shareable: false,
+          sensitivity: ['sensitive', 'restricted'].includes(domain?.defaultSensitivity)
+            ? domain.defaultSensitivity : 'private',
           archived_topic: false,
         };
         for (const k of ACCESS) if (!Object.hasOwn(e, k)) e[k] = fallback[k];

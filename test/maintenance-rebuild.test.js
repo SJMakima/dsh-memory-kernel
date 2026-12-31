@@ -32,7 +32,7 @@ test('I9/I12：删除整个索引后，从 Markdown 恢复单条隐私、共享�
   assert.equal(same.entry.text, entry.text);
 });
 
-test('旧格式无可见性字段时保留同域原索引权限，未知条目沿用域默认值并可审计', async (t) => {
+test('旧格式优先保留同域原索引权限，两份记录都缺失时限制在原会话并留审计', async (t) => {
   const { k, open, root } = await sandbox(t);
   const { entry, path: file } = await k.remember(candidate('旧版的个人记事内容', { sensitivity: 'private' }));
   const original = await fs.readFile(file, 'utf8');
@@ -42,9 +42,11 @@ test('旧格式无可见性字段时保留同域原索引权限，未知条目�
   assert.equal(await k.context(entry.id, { sessionId: 'demo:b' }), null);
   assert.equal(r.legacyAccess?.preserved, 1);
   await k.close();
-  const fresh = await open({ domains: [defineDomain({ id: 'demo', defaultSensitivity: 'shared' })],
-    config: { storage: { dbPath: path.join(root, 'old.db') } } });
-  assert.equal(fresh.db.prepare('SELECT sensitivity FROM entries').get().sensitivity, 'shared');
+  const fresh = await open({ domains: [defineDomain({ id: 'demo', defaultSensitivity: 'shared', shareableByDefault: true })],
+    config: { storage: { dbPath: path.join(root, 'old.db') }, privacy: { crossSessionSensitivity: true } } });
+  assert.deepEqual(fresh.db.prepare('SELECT sensitivity, shareable FROM entries').get(), { sensitivity: 'private', shareable: 0 });
+  assert.equal(await fresh.context(entry.id, { sessionId: 'demo:b' }), null);
+  assert.equal((await fresh.context(entry.id, { sessionId: 'demo:a' })).entry.text, entry.text);
   await fresh.audit.flush();
   assert.match(await fs.readFile(path.join(root, 'audit', 'rebuild-identity-defaulted.log'), 'utf8'), /demo/);
   assert.equal(await fs.readFile(file, 'utf8'), legacy);
