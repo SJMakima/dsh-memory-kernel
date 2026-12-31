@@ -13,32 +13,32 @@
 ## I2 已遗忘的条目永不通过 rebuild 复活
 
 **断言**：任何 entryId 一旦进入 tombstone，后续 rebuild（含 clean 全量重建）必须排除该条目——即使它从备份/快照/改名回到 md。
-**锚点**：`src/core/forget.js` readTombstones（唯一实现）；`src/core/rebuild.js` 扫描过滤 `alive = list.filter((e) => !tombstoned.has(e.id))`，且扫描范围覆盖 `domains` + `cold` 两棵树（`src/storage/md.js` listMarkdownFiles）。
+**锚点**　`src/core/forget.js` 统一读取遗忘记录。`src/core/rebuild-source.js` 在热区和冷存预检中排除已遗忘 ID。`src/core/rebuild.js` 再检查声明边与共现边两端的存活状态。
 **测试**：r156「验收核心：forget 后全量 rebuild 不复活（含冷存条目）」；r156「端到端复活」系列。
 
 ## I3 遗忘六位置闭环
 
 **断言**：forget(entryId, {confirmId}) 必须一次清六位置——① md 块（热+冷）② SQLite entries+FTS ③ 向量+内存索引 ④ entry_links ⑤ 冷存（md 块删除已覆盖 + files 行）⑥ git tombstone 锚点（前置写入 + fsync）。
-**锚点**：`src/core/forget.js` forget 主流程（六位置顺序：tombstone 锚点第⓪步先行）。
+**锚点**　`src/core/forget.js` 先保存防复活记录。主行删除时同步清空相关 L2 事实副本，包括退役版本。原对话、日记、外部备份与 Git 历史另行管理。
 **测试**：r156 四态表、六位置逐一断言（`coldFile`、`entries_fts_cold` 计数归零等）。
 
 ## I4 同一数据目录最多一个有效写入者
 
-**断言**：同一 root 同时最多一个进程持有 writer.lock；半写/不可解析锁一律 fail-closed（无论多老，不自动接管——持锁进程可能只是被暂停）；可解析且持有者已死的 stale 锁通过 rename 原子交接接管，交接绝不删掉对方的新锁。
-**锚点**：`src/storage/root-lock.js`（O_EXCL 创建 + validLockRecord 结构校验 + stale-taken-over rename 交接）；kernel 拿锁在 openDatabase 之前（不留"已开库无归属"句柄）。
-**测试**：r159 模块层全部用例（半写竞态 ×3、坏锁清抢、并发接管 Promise.allSettled、结构校验）；真机验证 audit root-lock.log（pid 16516→27912，v4.31.9）。
+**断言**　启用单写者模式后，同一目录最多一个进程持有写锁。半写和结构无效的锁拒绝自动接管。只有能确认持有者已退出的有效记录才允许接管。
+**锚点**　`src/storage/root-lock.js` 对旧锁记录以 `wx` 独占接管权，在保护期内复核原始内容和 PID，再以 `wx` 占用写锁。每次开库前完成锁判定。
+**测试**　`r159-root-lock.test.js` 和 `maintenance-lock.test.js` 覆盖半写、迟到读者和四个独立进程竞争。
 
 ## I5 失败的 rebuild 不破坏原有有效数据
 
-**断言**：rebuild 在**清任何表之前**完成全部危险检查——tombstone fatal corrupt（身份冲突/无法恢复 ID）抛错中止，此时 SQLite 原数据完好。
-**锚点**：`src/core/rebuild.js` `fatalCorrupt` 检查位于 `DELETE FROM ...` 之前。
-**测试**：r156 F-09「冲突：rebuild rejects + SQLite 行数中止前后不变」；「F-08 六坏形态直接 rebuild fail-closed + 行数不变」。
+**断言**　先扫描文件和遗忘记录，再准备向量。来源错误或写表失败不会留下只替换一部分的主索引。日记单独按域提交并报告失败域。
+**锚点**　`src/core/rebuild-source.js`、`src/core/rebuild.js` 的 `installSnapshot` 和 `src/core/diary.js`。向量缓存与审计不在主索引事务内。
+**测试**　`fault-injection.test.js`、`maintenance-rebuild.test.js`、`maintenance-diary.test.js`，包含合法空分片迁移、文件截断、维度变更与写表中断。
 
 ## I6 shared 只读旁路不可写
 
-**断言**：`singleWriter === 'shared'` 且未持锁的实例：读全放行；一切写动作（write/rebuild/forget/dream）明确抛错，绝不静默降级。
-**锚点**：`src/kernel.js` requireWriter()——写入口五处拦截；锁探测 acquired=false 时 writerLock 置 null。
-**测试**：r159「只读旁路可并行打开（读检索不受锁影响）」+「只读旁路写动作明确报错，不静默降级」；r159 模块层「allowShared 探测」「shared 只读旁路同样按活锁处理」。
+**断言**　`readOnly: true`、CLI `--shared` 以及遇到活锁的 `singleWriter: "shared"` 只允许读取。数据库以只读方式打开，读取不写命中日志或激活记录。
+**锚点**　`src/kernel.js` 的 `requireWriter`、`guardWrite` 和 `guardService` 统一保护写入。`src/storage/db.js` 不在只读连接上迁移建表。
+**测试**　`r159-root-lock.test.js`、`maintenance-writer.test.js` 与 `maintenance-visibility.test.js` 覆盖空闲只读、并发读写、缺库和维度不匹配。
 
 ## I7 身份双来源必须一致
 
@@ -54,9 +54,9 @@
 
 ## I9 身份信任只来自宿主
 
-**断言**：会话身份只信宿主注入的 ctx；`ctx.sessionId ?? args.domain` 类参数回退全废；无身份时写空出身、读 null（往隐私安全侧失败）；`trustSessionArgs` 是唯一显式逃生口。
-**锚点**：`src/index.js` 三处回退废除 + createTools 签名。
-**测试**：identity-trust 4 用例（伪造 args.sessionId 不可见、ctx 恒优先、空出身落库、逃生口）。
+**断言**　DSH 工具使用 `exec.agent.session.id`，缺失会话时返回符合各工具输出结构的禁用结果。通用工具默认只接受宿主上下文身份，`trustSessionArgs` 仅供显式可信集成。读取、上下文、稳定段、按会话检查派生内容和工具遗忘均须核对可见性。
+**锚点**　`src/core/access-gate.js`、`src/index.js` 和 `dsh/lib-index.js`。新条目将可见性写入 Markdown，旧条目恢复顺序见[检查与恢复](recovery.md)。
+**测试**　`identity-trust.test.js`、`r153-gate.test.js`、`maintenance-visibility.test.js`、`maintenance-cognitive.test.js` 和 `replay/dsh-session-replay.mjs`。
 
 ## I10 锁生命周期无泄漏（R-159.1 全构造段收口）
 
@@ -73,7 +73,7 @@
 ## I12 检索与过滤规则单一来源
 
 **断言**：热区与冷存（entries_fts 与 entries_fts_cold）使用同一套身份与过滤规则；冷存不是独立存储层而是 md 月文件 + 冷表，一切遗忘/重建过滤对二者同时生效。
-**锚点**：rebuild `p.includes('/cold/')` 只分桶不过滤差异；write.js 双表写、forget 双表删。
+**锚点**　`src/pure/paths.js` 按受管路径的相对层级识别冷热分桶。冷存先写目标，确认成功后移除热区原文。主表和两个全文索引同步切换。
 **测试**：r156 冷存条目 forget 后 `entries_fts_cold` 计数归零 + rebuild 不复活（含冷存）。
 
 ---
@@ -93,25 +93,26 @@
 
 ---
 
-## 附录 A · API 权限矩阵（2026-11-01 审计，外审阶段 4）
+## 附录 A · API 权限矩阵
 
-> 审计范围：内核 API（src/kernel.js 返回对象）、宿主 Agent 工具（dsh/lib-index.js 七个 memory_*）、
-> 宿主 webServer 路由（/api/plugins/dsh-memory-kernel/*，19 个子路由）。语义以现有代码为准，未改变任何行为。
+> 下表涵盖内核 API、宿主 Agent 工具及插件管理路由。
+> 宿主路由由 DSH 的 webServer 提供。底层数据库和受信运维 API 不应直接暴露给 Agent。
 
 ### A1 内核 API（kernel.memory / kernel.lifecycle / 平铺别名）
 
 | API | 普通模式 | shared（只读旁路） | 未初始化 | rebuild 运行中 |
 |---|---|---|---|---|
-| memory.search / context / transcript / inner / emotions / diary | 允许 | 允许 | 不可达* | 允许（读） |
+| memory.search / context / preStep 和流水层的查询方法 | 允许 | 允许，受身份约束 | 不可达* | 允许读取 |
 | memory.remember | 允许 | **拒绝**（requireWriter，明确报错） | 不可达* | **拒绝**（assertStableForWrite） |
 | memory.appendTranscript / appendInner / appendEmotionSelf | 允许 | **拒绝** | 不可达* | **拒绝** |
-| memory.extract / preStep / postStep | 允许 | 允许（读语义为主） | 不可达* | 允许 |
-| lifecycle.forget | 允许 | **拒绝** | 不可达* | **拒绝** |
+| memory.extract、写管线和认知重建 | 允许 | 拒绝 | 不可达* | 拒绝 |
+| memory.postStep | 按请求和域核对反馈 | 跳过写入 | 不可达* | 跳过写入 |
+| lifecycle.forget / forgetFor | 允许，后者需会话授权 | 拒绝 | 不可达* | 拒绝 |
 | lifecycle.dream | 允许 | **拒绝** | 不可达* | **拒绝** |
 | lifecycle.rebuild | 允许 | **拒绝** | 不可达* | **拒绝**（重入） |
 | lifecycle.close | 允许（幂等） | 允许（幂等） | 不可达* | 允许（会等当前操作收尾） |
 
-\* "不可达"：tools 注册与 API 暴露都发生在 createKernel+init 成功之后；初始化失败（含坏 db）时 kernel 对象不会生成，宿主拿不到工具、调用方拿不到实例——不存在"半初始化"暴露面（I8；本审计修复了该路径的锁残留，见 I10）。
+\* 表内“不可达”指完成初始化之前不应向宿主发布接口。直接调用 `createKernel` 的集成方在 `init()` 之前已持有实例，应以 `try/finally` 覆盖初始化和调用，并保证 `close()` 执行。
 
 **三层区分（R-158.5）**：Capability（kernel API）≠ Tool（Agent 工具）≠ Provider（DSH 生产适配器）。内核写能力在 shared 下从 API 层就不可达，工具层无需二次实现。
 
@@ -122,7 +123,7 @@
 | memory_search / memory_context | 关 = 返回 DISABLED_SHAPE（明确"记忆已关闭"形态） | 可用（读） | 检索含 include_cold 运维档 |
 | memory_remember | 关 = DISABLED_SHAPE | **内核层拒绝**（requireWriter 冒泡为工具错误） | 判重/低效用/pending 各有明确返回态 |
 | memory_inner | 关 = DISABLED_SHAPE | **内核层拒绝** | 自述流水（写） |
-| memory_forget | 关 = DISABLED_SHAPE | **内核层拒绝** | confirmId 二次确认；rebuild 运行中拒绝 |
+| memory_forget | 关 = DISABLED_SHAPE | **内核层拒绝** | 经 `forgetFor` 核对会话权限，再检查 `confirmId` |
 | memory_dream / memory_maybe_dream | 关 = DISABLED_SHAPE | **内核层拒绝** | 巩固（写） |
 
 工具注册只在 kernel 初始化成功后发生：初始化失败 → 工具不存在 → Agent 侧明确"无此工具"，无半初始化调用面。

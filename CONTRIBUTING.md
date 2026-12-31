@@ -18,13 +18,55 @@
 ## 本地验证
 
 ```bash
-npm install
-npm test                       # 全量 328+ 条
+npm ci
+npm test                       # 全量测试和门面检查
 npm run eval:privacy           # 隐私红线 12 项（退出码即门禁）
 node --test --test-concurrency=1   # 与发布门禁同款串行模式（wall-clock 断言在并发下会抖）
 ```
 
 提交前请确认上述命令在你改动后仍然全绿。
+
+### 发布前校验
+
+在临时目录生成插件副本，避免覆盖已安装的宿主。下面是 Bash 示例。
+
+```bash
+export DSH_PLUGIN_DIR="$(mktemp -d)/dsh-plugin"
+node scripts/sync-to-dsh.mjs --stage "$DSH_PLUGIN_DIR"
+npm run verify:release
+```
+
+也可以向发布检查传入源码 ZIP 路径。校验器使用 Python 3 的 `zipfile` 读取归档，并对照同目录的 `<文件名>.zip.manifest.sha256.txt`。每行包括小写 SHA-256、两个空格和 ZIP 内路径，末行可写整包哈希与 `(whole-archive)`。
+
+### 精简安装
+
+在独立工作副本中执行。此组验证 SQLite、全文检索和无向量维护路径。全量测试中的向量专项仍要求完整安装。
+
+```bash
+npm ci --omit=optional
+node --test --test-concurrency=1 test/maintenance*.test.js
+npm run eval:privacy
+```
+
+### Cordis 回放
+
+在已安装完整内核依赖的仓库根目录运行。下面的 PowerShell 示例将 Cordis、Schemastery 和插件副本放在临时目录，不修改仓库依赖。建议在独立终端中执行，避免临时环境变量影响之后的部署。
+
+```powershell
+$scratch = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $scratch | Out-Null
+Copy-Item -LiteralPath package.json,package-lock.json -Destination $scratch
+npm.cmd install --prefix $scratch --ignore-scripts --no-audit --no-fund @deepseek-ai/cordis@4.3.0 @deepseek-ai/schemastery@3.21.0
+$env:CORDIS_PATH = Join-Path $scratch 'node_modules/@deepseek-ai/cordis/lib/index.js'
+$env:DSH_PLUGIN_DIR = Join-Path $scratch 'plugin'
+node scripts/sync-to-dsh.mjs --stage $env:DSH_PLUGIN_DIR
+node scripts/sync-to-dsh.mjs --check
+node replay/cordis-fiber-replay.mjs
+node replay/dsh-apply-fault-replay.mjs
+node replay/dsh-session-replay.mjs
+```
+
+回放使用实际的 Cordis 和 DSH 插件入口，工具注册、会话和 Web 服务由本地测试桩提供。完整 DSH 客户端的界面、鉴权网关和线上模型需另做验证。
 
 ## 提交格式
 
