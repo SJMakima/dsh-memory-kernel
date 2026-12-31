@@ -9,7 +9,7 @@
  *      被跳过的安全测试等于没跑，宁可红灯不可静默绿。
  *   ② 门面边界断言通过（check-facade）。
  *   ③ sync:dsh:check：源码与部署副本一致（deploy 遗漏源码修复 = 拦下）。
- *   ④ 传入 zip 时：包内逐文件 sha256 重算，与 .sha256.txt 清单逐行比对；
+ *   ④ 传入 zip 时：包内逐文件 sha256 重算，与 .manifest.sha256.txt 清单逐行比对；
  *      清单末行整包指纹同时核对。清单缺失 = 失败。
  */
 import { spawnSync } from 'node:child_process';
@@ -17,6 +17,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import url from 'node:url';
+import { parseManifest } from './release-manifest.mjs';
 
 const here = path.dirname(url.fileURLToPath(import.meta.url));
 const project = path.resolve(here, '..');
@@ -62,7 +63,8 @@ record('门面边界断言', facade.status === 0, (facade.stdout ?? '').trim().s
 
 /* ③ 源码/部署一致性 */
 const sync = spawnSync(process.execPath, ['scripts/sync-to-dsh.mjs', '--check'], { cwd: project, encoding: 'utf8' });
-record('sync:dsh:check 源码与部署一致', sync.status === 0, (sync.stdout ?? '').trim().split('\n').pop() ?? '');
+record('sync:dsh:check 源码与部署一致', sync.status === 0,
+  [sync.stdout, sync.stderr, sync.error?.message].filter(Boolean).join('\n').trim());
 
 /* ④ 可选：发布包逐文件 hash 比对 */
 for (const zipPath of process.argv.slice(2)) {
@@ -73,20 +75,15 @@ for (const zipPath of process.argv.slice(2)) {
   if (!fs.existsSync(abs)) { record(`发布包 ${path.basename(abs)}`, false, '文件不存在'); continue; }
   if (!fs.existsSync(listPath)) { record(`发布包 ${path.basename(abs)}`, false, '缺 .manifest.sha256.txt 清单，拒绝无清单发布'); continue; }
 
-  const expected = new Map();
-  for (const line of fs.readFileSync(listPath, 'utf8').split('\n').filter(Boolean)) {
-    if (line.includes('(whole-archive')) continue;   // 整包指纹行单独核对，不进文件比对
-    const m = line.match(/^([0-9a-f]{64})  (.+)$/);
-    if (m) expected.set(m[2].replace(/\r$/, ''), m[1]);
+  let manifest;
+  try {
+    manifest = parseManifest(fs.readFileSync(listPath, 'utf8'));
+  } catch (err) {
+    record(`发布包 ${path.basename(abs)}`, false, `清单无效：${err.message}`);
+    continue;
   }
-  // 整包指纹（清单末行）
-  const wholeLine = fs.readFileSync(listPath, 'utf8').split('\n').filter(Boolean).find((l) => l.includes('whole-archive'));
-  let wholeOk = null;
-  if (wholeLine) {
-    const wm = wholeLine.match(/^([0-9a-f]{64})/);
-    const actualWhole = crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
-    wholeOk = wm && wm[1] === actualWhole;
-  }
+  const { expected, wholeHash } = manifest;
+  const wholeOk = crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex') === wholeHash;
 
   // 包内逐文件重算（不依赖外部 unzip 库：用 python zipfile，与打包端同源）
   const py = spawnSync('python', ['-X', 'utf8', '-c', `
@@ -99,8 +96,8 @@ for info in z.infolist():
     names.add(info.filename)
     print(hashlib.sha256(z.read(info)).hexdigest() + '  ' + info.filename)
 `, abs], { encoding: 'utf8' });
-  if (py.status !== 0 || !expected.size) {
-    record(`发布包 ${path.basename(abs)}`, false, py.status !== 0 ? '无法完整读取 ZIP' : '清单没有文件记录');
+  if (py.status !== 0) {
+    record(`发布包 ${path.basename(abs)}`, false, '无法完整读取 ZIP');
     continue;
   }
   const actual = new Map((py.stdout ?? '').split('\n').filter(Boolean).map((l) => {
@@ -116,12 +113,12 @@ for info in z.infolist():
   }
   for (const name of expected.keys()) if (!actual.has(name)) missing.push(name);
 
-  const ok = missing.length === 0 && mismatch.length === 0 && extra.length === 0 && wholeOk !== false && wholeOk !== null;
+  const ok = missing.length === 0 && mismatch.length === 0 && extra.length === 0 && wholeOk;
   record(
     `发布包 ${path.basename(abs)}：${actual.size} 文件逐文件比对`,
     ok,
-    ok ? `整包指纹 ${wholeOk ? '✓' : '未核对'}`
-       : `missing=${missing.length} mismatch=${mismatch.length} extra=${extra.length} 整包指纹=${wholeOk === null ? '清单缺末行' : wholeOk ? '✓' : '✗'}`
+    ok ? '整包指纹 ✓'
+       : `missing=${missing.length} mismatch=${mismatch.length} extra=${extra.length} 整包指纹=${wholeOk ? '✓' : '✗'}`
          + [...missing.slice(0, 3).map((n) => `\n   缺 ${n}`), ...mismatch.slice(0, 3).map((n) => `\n   差 ${n}`), ...extra.slice(0, 3).map((n) => `\n   多 ${n}`)].join(''),
   );
 }

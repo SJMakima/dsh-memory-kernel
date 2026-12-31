@@ -42,7 +42,9 @@ node scripts/sync-to-dsh.mjs --stage "$DSH_PLUGIN_DIR"
 npm run verify:release
 ```
 
-也可以向发布检查传入源码 ZIP 路径。校验器使用 Python 3 的 `zipfile` 读取归档，并对照同目录的 `<文件名>.zip.manifest.sha256.txt`。每行包括小写 SHA-256、两个空格和 ZIP 内路径，末行可写整包哈希与 `(whole-archive)`。
+`npm run sync:dsh:check` 只核对同步映射内的源码文件，不写入插件目录。匹配时退出码为 0，目标缺失或内容不一致时为 1。已有插件目录中的依赖和额外文件需要另行核实。
+
+也可以向发布检查传入源码 ZIP 路径。校验器使用 Python 3 的 `zipfile` 读取归档，并对照同目录的 `<文件名>.zip.manifest.sha256.txt`。每行包括小写 SHA-256、两个空格和 ZIP 内路径，末行必须写整包哈希与 `(whole-archive)`。
 
 ### 精简安装
 

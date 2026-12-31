@@ -129,7 +129,7 @@ npm run cli -- search "咖啡"
 
 ```bash
 npm run sync:dsh          # 仓库 → ~/.dsh/plugins/dsh-memory-kernel（同步后需重启 dsh web）
-npm run sync:dsh:check    # 只看差异不写
+npm run sync:dsh:check    # 只核对映射内的文件，有差异时退出码为 1
 ```
 
 - 宿主规则明细见 `docs/host-compat-matrix.md` 的"实测补充"（render 必须在 output 内、
