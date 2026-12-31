@@ -90,10 +90,11 @@ export function createTools(kernel, { trustSessionArgs = false } = {}) {
         required: ['query'],
       },
       async handler(args = {}, ctx = {}) {
+        const sessionId = trustedSession(ctx, args);
         const r = await kernel.memory.search({
           query: args.query,
-          sessionId: trustedSession(ctx, args),
-          domain: args.domain,
+          sessionId,
+          viewer: ctx.viewer ?? ctx.userId ?? null,
           topK: args.top_k,
           minPersistence: args.min_persistence,
           includeCold: args.include_cold === true,
@@ -362,8 +363,8 @@ export function createPlugin(options = {}) {
       // 总开关闸门：**在注册处统一包**，不在每个 handler 里手写——以后加工具漏挂的可能性归零。
       // 只闸行为不注销注册：宿主没有运行时 unregister 单工具的路径，禁用时 handler 返回 disabled。
       const withGate = (handler) => async (args, ctx) => {
-        if (!kernel.cfg.plugin.enabled) {
-          return { status: 'disabled', note: '插件总开关已关闭（plugin.enabled=false）' };
+        if (!kernel.cfg.plugin.enabled || kernel.cfg.plugin.blockedSessions?.includes(ctx?.sessionId)) {
+          return { status: 'disabled', note: '记忆功能已关闭（插件或当前会话）' };
         }
         return handler(args, ctx);
       };

@@ -77,13 +77,11 @@ try {
   }
   throw err;
 }
-await kernel.init();
-// CLI 是单发场景，等模型就绪更省心（宿主不要等：就绪标志与模型预热是两档，见 README）
-await kernel.whenEmbeddingReady();
-const tools = createTools(kernel);
-const session = `${domainId}:cli`;
-
 try {
+  await kernel.init();
+  await kernel.whenEmbeddingReady();
+  const tools = createTools(kernel);
+  const session = `${domainId}:cli`;
   if (cmd === 'remember') {
     const text = argv[1];
     if (!text) throw new Error('缺少文本');
@@ -118,7 +116,7 @@ try {
       console.log(`   type=${e.type} p=${e.persistence} hits=${e.activation_count}${e.cold ? ' cold' : ''}`);
     }
   } else if (cmd === 'context') {
-    const res = await tools.memory_context.handler({ entry_id: argv[1] });
+    const res = await tools.memory_context.handler({ entry_id: argv[1] }, { sessionId: session });
     console.log(JSON.stringify(res, null, 2));
   } else if (cmd === 'dream') {
     console.log(JSON.stringify((await kernel.lifecycle.dream()).steps, null, 2));

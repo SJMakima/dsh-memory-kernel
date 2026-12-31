@@ -74,6 +74,7 @@ export function createDiary({ db, cfg, domains, inner, transcript, llm, audit, r
     const entries = db.prepare(`
       SELECT id, text, topic_tags, emotion, emotion_owner, entry_type FROM entries
       WHERE domain_id = ? AND observed_at >= ? AND observed_at < ? AND superseded_by IS NULL
+        AND cold = 0 AND archived_topic = 0 AND sensitivity = 'normal'
       ORDER BY observed_at
     `).all(domainId, start, end);
     const sessions = [...new Set(msgs.map((m) => m.session_id).filter(Boolean))];

@@ -243,7 +243,7 @@ export async function createKernel(options = {}) {
       db, cfg, vec, files, audit, security, domains, write, transcript, inner, diary, reranker: options.reranker, gate,
     });
     dream = createDream({ db, cfg, vec, files, audit, domains, write, llm, diary, inner, transcript, emotions });
-    assembler = createAssembler({ db, cfg, audit, domains, emotions });
+    assembler = createAssembler({ db, cfg, audit, domains, emotions, gate, security });
     // 【R-164.2】认知派生层：L2 场景派生 MVP（纯函数全量重算，AD-01/05/06 见 cognitive.js 文件头）。
     // 【R-164.4】注入 domains/gate：inspectFor 的域路由（I13）与来源闭包可见性判定与检索同源。
     cognitive = createCognitive({ db, cfg, audit, domains, gate });
@@ -423,7 +423,7 @@ export async function createKernel(options = {}) {
     async function search(req = {}) {
       if (!ready) throw new Error('kernel not ready');
       const sessionId = req.sessionId ?? req.domain;
-      const domain = domains.routeDomain(sessionId) ?? domains.get(req.domain);
+      const domain = cfg.plugin.blockedSessions?.includes(sessionId) ? null : domains.routeDomain(sessionId);
       if (!domain) return { domain: null, entries: [], contexts: [], intent: 'factual', elapsedMs: 0, coldScanMs: 0, opsQuery: !!req.includeCold };
       return retrieve.retrieve({
         ...req,
@@ -460,16 +460,17 @@ export async function createKernel(options = {}) {
      * `agent/pre-step`：自包含短路（唯一判定点 [R-45]）→ 检索 → 三段组装。
      * 返回的 messages 已剥离历史动态段并注入本轮动态段。
      */
-    async function preStep({ sessionId, messages, includeCold = false, minPersistence, topK }) {
+    async function preStep({ sessionId, messages, includeCold = false, minPersistence, topK, viewer, userId }) {
       // 总开关闸门：**整条短路**，不是"只跳过检索"。guide + 稳定段里全是记忆，
       // 组装了再丢弃等于掩耳盗铃；历史轮里已注入的 <memory_context> 也必须剥掉，
       // 否则上外审漏进上下文的记忆在禁用后还在漏（验收：拼装结果里没有任何记忆相关字符串）。
-      if (!cfg.plugin.enabled) {
+      if (!cfg.plugin.enabled || cfg.plugin.blockedSessions?.includes(sessionId)) {
         return { skipped: 'disabled', system: '', messages: assembler.stripHistoricalDynamic(messages) };
       }
       const query = lastUserText(messages);
       const domain = domains.routeDomain(sessionId);
-      if (!domain) return { skipped: 'no-domain', system: '', messages };
+      if (!domain) return { skipped: 'no-domain', system: '', messages: assembler.stripHistoricalDynamic(messages) };
+      const request = { sessionId, viewer: viewer ?? userId ?? null };
 
       // 先剥离历史动态段，再算"工作记忆"——否则上外审的 `<memory_context>` 会被当成
       // 外审对话内容再抄进本轮动态段（上下文里出现嵌套的记忆块）。
@@ -479,16 +480,16 @@ export async function createKernel(options = {}) {
         // 短路只影响动态段；system prompt（guide + 稳定段）仍要注入
         return {
           skipped: 'self-contained',
-          system: assembler.systemPrompt(domain.id),
-          messages,
+          system: assembler.systemPrompt(domain.id, request),
+          messages: stripped,
         };
       }
 
       const result = await retrieve.retrieve({
-        sessionId, query, includeCold, minPersistence, topK, requestId: newUlid(),
+        ...request, query, includeCold, minPersistence, topK, requestId: newUlid(),
       });
       const out = assembler.assemble({
-        sessionId, messages: stripped, result, recentTurns: recentTurns(stripped),
+        ...request, messages: stripped, result, recentTurns: recentTurns(stripped),
       });
       return { ...out, result, skipped: null };
     }
@@ -500,12 +501,12 @@ export async function createKernel(options = {}) {
     async function postStep({ sessionId, userMessage, requestId }) {
       if (readonly || rebuildRunning || closePromise) return { updated: false, skipped: readonly ? 'read-only' : 'busy' };
       // 闸门：禁用时巩固信号与 verified 绑定都不采样（identity 指标在 dream 第 10 步，由 dream 闸门覆盖）
-      if (!cfg.plugin.enabled) return { updated: false, skipped: 'disabled' };
+      if (!cfg.plugin.enabled || cfg.plugin.blockedSessions?.includes(sessionId)) return { updated: false, skipped: 'disabled' };
       const domain = domains.routeDomain(sessionId);
       if (!domain) return { updated: false };
 
       if (cfg.trust.verifiedEnabled && requestId && detectVerified(userMessage, cfg)) {
-        const row = db.prepare('SELECT entry_ids FROM retrieval_log WHERE request_id = ?').get(requestId);
+        const row = db.prepare('SELECT entry_ids FROM retrieval_log WHERE request_id = ? AND domain_id = ?').get(requestId, domain.id);
         if (row) {
           const [first] = JSON.parse(row.entry_ids);
           if (first) {

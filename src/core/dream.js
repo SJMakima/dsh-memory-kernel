@@ -492,6 +492,7 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
                GROUP_CONCAT(DISTINCT e.id) AS ids
         FROM entry_triples t JOIN entries e ON e.id = t.entry_id
         WHERE t.domain_id = ? AND e.cold = 0 AND e.superseded_by IS NULL AND e.entry_type = 'fact'
+          AND e.sensitivity = 'normal' AND e.archived_topic = 0
         GROUP BY t.subject_key, t.attribute
         HAVING n >= 2
         ORDER BY n DESC, t.subject_key, t.attribute
@@ -635,7 +636,7 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
 
     const fresh = db.prepare(`
       SELECT id, domain_id, text FROM entries
-      WHERE cold = 0 AND superseded_by IS NULL AND recorded_at >= ?
+      WHERE cold = 0 AND superseded_by IS NULL AND sensitivity = 'normal' AND archived_topic = 0 AND recorded_at >= ?
       ORDER BY recorded_at DESC LIMIT ?`).all(snapshotTs - lookbackDays * 864e5, maxPairsPerRun * 2);
     if (!fresh.length) return { skipped: 'no-recent-entries' };
 
@@ -649,7 +650,8 @@ export function createDream({ db, cfg, vec, files, audit, domains, write, llm, d
       for (const h of hits) {
         const hitId = h.id ?? h.entry_id;
         if (!hitId || hitId === e.id || seen.has(`${e.id}\u0000${hitId}`)) continue;
-        const other = db.prepare('SELECT id, text FROM entries WHERE id = ? AND cold = 0 AND superseded_by IS NULL').get(hitId);
+        const other = db.prepare(`SELECT id, text FROM entries WHERE id = ? AND domain_id = ? AND cold = 0
+          AND superseded_by IS NULL AND sensitivity = 'normal' AND archived_topic = 0`).get(hitId, e.domain_id);
         if (!other || other.text === e.text) continue;
         seen.add(`${e.id}\u0000${hitId}`);
         seen.add(`${hitId}\u0000${e.id}`);
